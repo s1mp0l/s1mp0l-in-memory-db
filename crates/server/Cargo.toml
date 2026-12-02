@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bitflags = "2"
 bytes = "1"
 mio = { version = "1", features = ["os-poll", "net"] }
 resp = { path = "../resp" }

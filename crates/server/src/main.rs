@@ -1,4 +1,6 @@
 mod cmd;
+mod db;
+mod glob;
 mod net;
 
 use std::net::SocketAddr;

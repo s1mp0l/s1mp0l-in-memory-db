@@ -1,7 +1,8 @@
 //! Keyspace: `Db` is the single access point for all commands.
 
 use bytes::Bytes;
-use std::collections::HashMap;
+use ds::Dict;
+use std::time::Duration;
 
 pub const NUM_DBS: usize = 16;
 
@@ -40,43 +41,8 @@ impl Value {
     }
 }
 
-/// Hash table behind its own API so stage 3 can replace `std::HashMap`.
-#[derive(Default)]
-struct Dict {
-    map: HashMap<Bytes, Value>,
-}
-
-impl Dict {
-    fn get(&self, key: &[u8]) -> Option<&Value> {
-        self.map.get(key)
-    }
-    fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
-        self.map.get_mut(key)
-    }
-    fn insert(&mut self, key: Bytes, v: Value) -> Option<Value> {
-        self.map.insert(key, v)
-    }
-    fn remove(&mut self, key: &[u8]) -> Option<Value> {
-        self.map.remove(key)
-    }
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-    fn clear(&mut self) {
-        self.map.clear()
-    }
-    fn keys(&self) -> impl Iterator<Item = &Bytes> {
-        self.map.keys()
-    }
-    /// Nth key in iteration order (stage 3 will sample buckets instead).
-    fn nth_key(&self, n: usize) -> Option<&Bytes> {
-        self.map.keys().nth(n)
-    }
-}
-
 pub struct Db {
-    dict: Dict,
-    rng: u64,
+    dict: Dict<Bytes, Value>,
 }
 
 impl Default for Db {
@@ -87,10 +53,7 @@ impl Default for Db {
 
 impl Db {
     pub fn new() -> Self {
-        Db {
-            dict: Dict::default(),
-            rng: 0x9E37_79B9_7F4A_7C15,
-        }
+        Db { dict: Dict::new() }
     }
 
     // TODO(stage 4): lookups must check the TTL and lazily delete expired keys.
@@ -127,20 +90,19 @@ impl Db {
         n
     }
 
+    /// One `Dict::scan` step: calls `f` for every entry in the visited buckets and
+    /// returns the next cursor (0 = finished).
     // TODO(stage 4): skip expired keys.
-    pub fn keys(&self) -> impl Iterator<Item = &Bytes> {
-        self.dict.keys()
+    pub fn scan(&self, cursor: u64, mut f: impl FnMut(&Bytes, &Value)) -> u64 {
+        self.dict.scan(cursor, |k, v| f(k, v))
     }
 
-    pub fn random_key(&mut self) -> Option<Bytes> {
-        let n = self.dict.len();
-        if n == 0 {
-            return None;
-        }
-        // xorshift64
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.dict.nth_key(self.rng as usize % n).cloned()
+    pub fn random_key(&self) -> Option<Bytes> {
+        self.dict.random_entry().map(|(k, _)| k.clone())
+    }
+
+    /// Cron work: let an idle table finish its incremental rehash.
+    pub fn rehash_for(&mut self, budget: Duration) {
+        self.dict.rehash_for(budget);
     }
 }

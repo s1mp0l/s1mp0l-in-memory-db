@@ -152,6 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("flushdb", -1, W, NOKEY, keys::flushdb),
     spec("flushall", -1, W, NOKEY, keys::flushall),
     spec("keys", 2, R, NOKEY, keys::keys),
+    spec("scan", -2, R, NOKEY, keys::scan),
     spec("select", 2, CmdFlags::empty(), NOKEY, server::select),
     // server
     spec("ping", -1, R, NOKEY, server::ping),

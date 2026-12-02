@@ -108,9 +108,76 @@ pub fn flushall(ctx: &mut Ctx, argv: &[Bytes]) {
 
 pub fn keys(ctx: &mut Ctx, argv: &[Bytes]) {
     let pat = &argv[1];
-    let matched: Vec<&Bytes> = ctx.db.keys().filter(|k| glob_match(pat, k)).collect();
+    // Walk with the scan cursor: correct regardless of the rehash state.
+    let mut matched: Vec<Bytes> = Vec::new();
+    let mut cursor = 0;
+    loop {
+        cursor = ctx.db.scan(cursor, |k, _| {
+            if glob_match(pat, k) {
+                matched.push(k.clone());
+            }
+        });
+        if cursor == 0 {
+            break;
+        }
+    }
     ctx.out.array_len(matched.len());
-    for k in matched {
+    for k in &matched {
+        ctx.out.bulk(k);
+    }
+}
+
+/// SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]
+pub fn scan(ctx: &mut Ctx, argv: &[Bytes]) {
+    let Some(mut cursor) = std::str::from_utf8(&argv[1])
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return ctx.out.error("ERR invalid cursor");
+    };
+    let mut count = 10usize;
+    let mut pat: Option<&[u8]> = None;
+    let mut ty: Option<&[u8]> = None;
+    let mut i = 2;
+    while i < argv.len() {
+        let a = &argv[i];
+        let has_arg = i + 1 < argv.len();
+        if a.eq_ignore_ascii_case(b"COUNT") && has_arg {
+            match super::parse_i64(&argv[i + 1]) {
+                None => return ctx.out.error(super::ERR_NOT_INT),
+                Some(n) if n < 1 => return ctx.out.error(ERR_SYNTAX),
+                Some(n) => count = n as usize,
+            }
+        } else if a.eq_ignore_ascii_case(b"MATCH") && has_arg {
+            // "*" matches everything: skip the matcher.
+            pat = Some(&argv[i + 1][..]).filter(|p| *p != b"*");
+        } else if a.eq_ignore_ascii_case(b"TYPE") && has_arg {
+            ty = Some(&argv[i + 1]);
+        } else {
+            return ctx.out.error(ERR_SYNTAX);
+        }
+        i += 2;
+    }
+    let mut found: Vec<Bytes> = Vec::new();
+    let mut max_iter = count.saturating_mul(10);
+    loop {
+        cursor = ctx.db.scan(cursor, |k, v| {
+            if pat.is_none_or(|p| glob_match(p, k))
+                && ty.is_none_or(|t| t.eq_ignore_ascii_case(v.type_name().as_bytes()))
+            {
+                found.push(k.clone());
+            }
+        });
+        max_iter -= 1;
+        if cursor == 0 || max_iter == 0 || found.len() >= count {
+            break;
+        }
+    }
+    ctx.out.array_len(2);
+    ctx.out.bulk(cursor.to_string().as_bytes());
+    ctx.out.array_len(found.len());
+    for k in &found {
         ctx.out.bulk(k);
     }
 }

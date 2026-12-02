@@ -691,3 +691,48 @@ fn copy_move_substr() {
     assert_eq!(c.cmd(&["dbsize"]), int(2));
     assert_eq!(c.cmd(&["function", "flush"]), ok());
 }
+
+#[test]
+fn scan_walks_all_keys_with_match_count_type() {
+    let mut c = Client::new();
+    for i in 0..500 {
+        c.cmd(&["set", &format!("key:{i}"), "v"]);
+    }
+    for i in 0..20 {
+        c.cmd(&["set", &format!("other:{i}"), "v"]);
+    }
+    let walk = |c: &mut Client, extra: &[&str]| {
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = "0".to_string();
+        loop {
+            let mut args = vec!["scan", cursor.as_str()];
+            args.extend_from_slice(extra);
+            let R::Arr(Some(r)) = c.cmd(&args) else {
+                panic!("bad scan reply")
+            };
+            let R::Bulk(Some(cur)) = &r[0] else { panic!() };
+            let R::Arr(Some(keys)) = &r[1] else { panic!() };
+            for k in keys {
+                let R::Bulk(Some(k)) = k else { panic!() };
+                seen.insert(k.clone());
+            }
+            cursor = String::from_utf8(cur.clone()).unwrap();
+            if cursor == "0" {
+                return seen;
+            }
+        }
+    };
+    assert_eq!(walk(&mut c, &[]).len(), 520);
+    assert_eq!(walk(&mut c, &["COUNT", "7"]).len(), 520);
+    assert_eq!(walk(&mut c, &["MATCH", "other:*"]).len(), 20);
+    assert_eq!(walk(&mut c, &["TYPE", "string"]).len(), 520);
+    assert_eq!(walk(&mut c, &["TYPE", "list"]).len(), 0);
+    assert_eq!(c.cmd(&["scan", "abc"]), err("ERR invalid cursor"));
+    assert_eq!(c.cmd(&["scan", "0", "COUNT", "0"]), err("ERR syntax error"));
+    assert_eq!(c.cmd(&["scan", "0", "FOO"]), err("ERR syntax error"));
+    let R::Arr(Some(k)) = c.cmd(&["keys", "key:*"]) else {
+        panic!()
+    };
+    assert_eq!(k.len(), 500);
+    assert!(matches!(c.cmd(&["randomkey"]), R::Bulk(Some(_))));
+}

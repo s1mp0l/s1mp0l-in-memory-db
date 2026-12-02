@@ -10,8 +10,11 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Period of the background tick (incremental rehash of idle tables).
+const CRON_INTERVAL: Duration = Duration::from_millis(100);
+const REHASH_BUDGET: Duration = Duration::from_millis(1);
 const LISTENER: Token = Token(0);
 const READ_CHUNK: usize = 16 * 1024;
 /// Max bytes read from one connection per event (fairness).
@@ -35,6 +38,7 @@ pub struct EventLoop {
     dbs: Vec<Db>,
     table: CommandTable,
     now_ms: u64,
+    last_cron: Instant,
     pending_writes: Vec<usize>,
     resume: Vec<usize>,
     to_close: Vec<usize>,
@@ -65,6 +69,7 @@ impl EventLoop {
             dbs: (0..NUM_DBS).map(|_| Db::new()).collect(),
             table: CommandTable::new(),
             now_ms: 0,
+            last_cron: Instant::now(),
             pending_writes: Vec::new(),
             resume: Vec::new(),
             to_close: Vec::new(),
@@ -77,7 +82,7 @@ impl EventLoop {
         while !stop.load(Ordering::Relaxed) {
             // Do not sleep while some connection still has unprocessed input.
             let timeout = if self.resume.is_empty() {
-                Duration::from_millis(200)
+                CRON_INTERVAL
             } else {
                 Duration::ZERO
             };
@@ -122,8 +127,24 @@ impl EventLoop {
             }
             self.flush_pending();
             self.close_dead();
+            if self.last_cron.elapsed() >= CRON_INTERVAL {
+                self.cron();
+            }
         }
         Ok(())
+    }
+
+    /// Periodic tick: gives the databases 1 ms of rehash time in total.
+    fn cron(&mut self) {
+        self.last_cron = Instant::now();
+        let start = Instant::now();
+        for db in &mut self.dbs {
+            let left = REHASH_BUDGET.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            db.rehash_for(left);
+        }
     }
 
     fn accept(&mut self) {

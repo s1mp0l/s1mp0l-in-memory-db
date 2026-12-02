@@ -2,7 +2,7 @@
 
 use super::expire::{absolute_ms, err_invalid_expire};
 use super::{
-    Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, MAX_STRING_LEN, parse_i64,
+    Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, MAX_STRING_LEN, argv_of, parse_i64,
     wrong_args,
 };
 use crate::db::{Db, Value};
@@ -111,11 +111,26 @@ pub fn set(ctx: &mut Ctx, argv: &[Bytes]) {
     }
     store(ctx, &argv[1], argv[2].to_vec(), when, keepttl);
     ctx.dirty += 1;
+    if argv.len() > 3 {
+        propagate_set(ctx, &argv[1], &argv[2], when, keepttl);
+    }
     if get {
         reply_opt(ctx.out, old.as_deref());
     } else {
         ctx.out.simple("OK");
     }
+}
+
+/// AOF form of a SET with options: only the effect (no NX/XX/GET, absolute expiry).
+fn propagate_set(ctx: &mut Ctx, key: &Bytes, val: &Bytes, when: Option<i64>, keepttl: bool) {
+    let now = ctx.db.now() as i64;
+    let cmd = match when {
+        Some(w) if w <= now => argv_of(&[b"DEL", key]),
+        Some(w) => argv_of(&[b"SET", key, val, b"PXAT", w.to_string().as_bytes()]),
+        None if keepttl => argv_of(&[b"SET", key, val, b"KEEPTTL"]),
+        None => argv_of(&[b"SET", key, val]),
+    };
+    ctx.propagate(cmd);
 }
 
 fn setex_generic(ctx: &mut Ctx, argv: &[Bytes], unit: i64) {
@@ -128,6 +143,7 @@ fn setex_generic(ctx: &mut Ctx, argv: &[Bytes], unit: i64) {
     };
     store(ctx, &argv[1], argv[3].to_vec(), Some(when), false);
     ctx.dirty += 1;
+    propagate_set(ctx, &argv[1], &argv[3], Some(when), false);
     ctx.out.simple("OK");
 }
 
@@ -179,13 +195,16 @@ pub fn getex(ctx: &mut Ctx, argv: &[Bytes]) {
     if let Some(w) = when {
         if w <= now {
             ctx.db.remove(&argv[1]);
+            ctx.propagate(argv_of(&[b"DEL", &argv[1]]));
         } else {
             ctx.db.set_expire(&argv[1], Some(w as u64));
+            ctx.propagate(argv_of(&[b"PEXPIREAT", &argv[1], w.to_string().as_bytes()]));
         }
         ctx.dirty += 1;
     } else if persist && ctx.db.expire_of(&argv[1]) != Some(None) {
         ctx.db.set_expire(&argv[1], None);
         ctx.dirty += 1;
+        ctx.propagate(argv_of(&[b"PERSIST", &argv[1]]));
     }
 }
 
@@ -438,6 +457,7 @@ pub fn incrbyfloat(ctx: &mut Ctx, argv: &[Bytes]) {
     }
     let s = format_float(new).into_bytes();
     ctx.out.bulk(&s);
+    ctx.propagate(argv_of(&[b"SET", &argv[1], &s, b"KEEPTTL"]));
     ctx.db.set_keep_ttl(&argv[1], Value::Str(s));
     ctx.dirty += 1;
 }

@@ -30,19 +30,25 @@ fn free_port() -> u16 {
 }
 
 impl TestServer {
+    #[allow(dead_code)] // not every test binary starts a plain server
     pub fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    pub fn start_with(extra: &[String]) -> Self {
         for _ in 0..5 {
-            if let Some(s) = Self::try_start() {
+            if let Some(s) = Self::try_start(extra) {
                 return s;
             }
         }
         panic!("server did not start");
     }
 
-    fn try_start() -> Option<Self> {
+    fn try_start(extra: &[String]) -> Option<Self> {
         let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
             .args(["--port", &port.to_string()])
+            .args(extra)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

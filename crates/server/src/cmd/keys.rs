@@ -91,7 +91,8 @@ pub fn flushdb(ctx: &mut Ctx, argv: &[Bytes]) {
     if !flush_mode_ok(argv) {
         return ctx.out.error(ERR_SYNTAX);
     }
-    ctx.dirty += ctx.db.clear() as u64;
+    // Always logged, even when this database is empty.
+    ctx.dirty += ctx.db.clear().max(1) as u64;
     ctx.out.simple("OK");
 }
 
@@ -99,7 +100,7 @@ pub fn flushall(ctx: &mut Ctx, argv: &[Bytes]) {
     if !flush_mode_ok(argv) {
         return ctx.out.error(ERR_SYNTAX);
     }
-    ctx.dirty += ctx.db.clear() as u64;
+    ctx.dirty += ctx.db.clear().max(1) as u64;
     // The other databases are not reachable from here; the event loop applies this.
     ctx.effects.push(Effect::FlushAll);
     ctx.out.simple("OK");

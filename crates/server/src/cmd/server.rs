@@ -225,3 +225,21 @@ pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
     ctx.out.bulk(b"modules");
     ctx.out.array_len(0);
 }
+
+/// SAVE: synchronous snapshot of every database (the command pauses the loop while it runs).
+pub fn save(ctx: &mut Ctx, _argv: &[Bytes]) {
+    let dbs: Vec<&crate::db::Db> = ctx
+        .before
+        .iter()
+        .chain(std::iter::once(&*ctx.db))
+        .chain(ctx.after.iter())
+        .collect();
+    let path = crate::persist::snapshot::config().path();
+    match crate::persist::snapshot::save(&path, &dbs) {
+        Ok(()) => ctx.out.simple("OK"),
+        Err(e) => ctx.out.error(&format!(
+            "ERR snapshot failed: {}",
+            e.to_string().replace(['\r', '\n'], " ")
+        )),
+    }
+}

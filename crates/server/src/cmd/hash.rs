@@ -188,8 +188,9 @@ pub fn hincrbyfloat(ctx: &mut Ctx, argv: &[Bytes]) {
     let s = Bytes::from(format_float(new));
     ctx.out.bulk(&s);
     let h = ctx.db.get_or_create::<Hash>(&argv[1]).expect("checked");
-    h.insert(argv[2].clone(), s);
+    h.insert(argv[2].clone(), s.clone());
     ctx.dirty += 1;
+    ctx.propagate(super::argv_of(&[b"HSET", &argv[1], &argv[2], &s]));
 }
 
 /// Small xorshift generator seeded from the clock; good enough for random sampling.

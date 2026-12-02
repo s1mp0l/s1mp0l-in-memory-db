@@ -1,6 +1,6 @@
 //! TTL commands: EXPIRE family, TTL family, PERSIST.
 
-use super::{Ctx, ERR_NOT_INT, parse_i64};
+use super::{Ctx, ERR_NOT_INT, argv_of, parse_i64};
 use bytes::Bytes;
 use resp::RespWrite;
 
@@ -69,8 +69,10 @@ fn expire_generic(ctx: &mut Ctx, argv: &[Bytes], unit_ms: i64, relative: bool) {
     }
     if when <= now as i64 {
         ctx.db.remove(key);
+        ctx.propagate(argv_of(&[b"DEL", key]));
     } else {
         ctx.db.set_expire(key, Some(when as u64));
+        ctx.propagate(argv_of(&[b"PEXPIREAT", key, when.to_string().as_bytes()]));
     }
     ctx.dirty += 1;
     ctx.out.int(1);

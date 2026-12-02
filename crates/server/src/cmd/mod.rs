@@ -4,9 +4,10 @@ mod expire;
 mod hash;
 mod keys;
 mod list;
-mod set;
 mod server;
+mod set;
 mod string;
+mod zset;
 
 use crate::db::Db;
 use bitflags::bitflags;
@@ -207,6 +208,39 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("sunionstore", -3, WM, (1, -1, 1), set::sunionstore),
     spec("sdiffstore", -3, WM, (1, -1, 1), set::sdiffstore),
     spec("sscan", -3, R, ONE, set::sscan),
+    // sorted sets
+    spec("zadd", -4, WM, ONE, zset::zadd),
+    spec("zincrby", 4, WM, ONE, zset::zincrby),
+    spec("zrem", -3, W, ONE, zset::zrem),
+    spec("zcard", 2, R, ONE, zset::zcard),
+    spec("zscore", 3, R, ONE, zset::zscore),
+    spec("zmscore", -3, R, ONE, zset::zmscore),
+    spec("zrank", -3, R, ONE, zset::zrank),
+    spec("zrevrank", -3, R, ONE, zset::zrevrank),
+    spec("zcount", 4, R, ONE, zset::zcount),
+    spec("zlexcount", 4, R, ONE, zset::zlexcount),
+    spec("zrange", -4, R, ONE, zset::zrange),
+    spec("zrevrange", -4, R, ONE, zset::zrevrange),
+    spec("zrangebyscore", -4, R, ONE, zset::zrangebyscore),
+    spec("zrevrangebyscore", -4, R, ONE, zset::zrevrangebyscore),
+    spec("zrangebylex", -4, R, ONE, zset::zrangebylex),
+    spec("zrevrangebylex", -4, R, ONE, zset::zrevrangebylex),
+    spec("zrangestore", -5, WM, (1, 2, 1), zset::zrangestore),
+    spec("zremrangebyrank", 4, W, ONE, zset::zremrangebyrank),
+    spec("zremrangebyscore", 4, W, ONE, zset::zremrangebyscore),
+    spec("zremrangebylex", 4, W, ONE, zset::zremrangebylex),
+    spec("zpopmin", -2, W, ONE, zset::zpopmin),
+    spec("zpopmax", -2, W, ONE, zset::zpopmax),
+    spec("zmpop", -4, W, NOKEY, zset::zmpop),
+    spec("zunionstore", -4, WM, NOKEY, zset::zunionstore),
+    spec("zinterstore", -4, WM, NOKEY, zset::zinterstore),
+    spec("zdiffstore", -4, WM, NOKEY, zset::zdiffstore),
+    spec("zunion", -3, R, NOKEY, zset::zunion),
+    spec("zinter", -3, R, NOKEY, zset::zinter),
+    spec("zdiff", -3, R, NOKEY, zset::zdiff),
+    spec("zintercard", -3, R, NOKEY, zset::zintercard),
+    spec("zrandmember", -2, R, ONE, zset::zrandmember),
+    spec("zscan", -3, R, ONE, zset::zscan),
     // keys
     spec("del", -2, W, ALL, keys::del),
     spec("unlink", -2, W, ALL, keys::del),

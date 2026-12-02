@@ -175,7 +175,7 @@ fn approx_size(v: &crate::db::Value) -> usize {
             Value::List(l) => l.iter().map(b).sum(),
             Value::Hash(h) => h.iter().map(|(k, v)| b(k) + b(v)).sum(),
             Value::Set(s) => s.members().iter().map(b).sum(),
-            Value::ZSet(z) => z.keys().map(|k| b(k) + 8).sum(),
+            Value::ZSet(z) => z.iter().map(|(k, _)| b(k) + 8).sum(),
         }
 }
 

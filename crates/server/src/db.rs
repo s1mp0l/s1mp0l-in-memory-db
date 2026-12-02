@@ -14,9 +14,6 @@ pub enum SetRepr {
     Int(IntSet),
     Hash(HashSet<Bytes>),
 }
-/// Placeholder payload for sorted sets; the ZSet step replaces it with the real type.
-/// TODO(zset): swap the alias for the real `ZSet` and update the `collection!` line for it.
-pub type ZSetRepr = HashMap<Bytes, f64>;
 
 /// A stored value. To add or change a type: edit the variant here, `type_name`,
 /// `is_empty_collection`, and the `collection!`/`impl Collection` line (generic typed access
@@ -27,7 +24,7 @@ pub enum Value {
     List(VecDeque<Bytes>),
     Hash(HashMap<Bytes, Bytes>),
     Set(SetRepr),
-    ZSet(ZSetRepr),
+    ZSet(ds::ZSet),
 }
 
 /// Returned when a key holds a value of another type; commands reply `ERR_WRONGTYPE`.
@@ -71,8 +68,7 @@ macro_rules! collection {
 collection!(VecDeque<Bytes>, List, VecDeque::new());
 collection!(HashMap<Bytes, Bytes>, Hash, HashMap::new());
 collection!(SetRepr, Set, SetRepr::Int(IntSet::new()));
-// TODO(zset): follows the alias above.
-collection!(HashMap<Bytes, f64>, ZSet, HashMap::new());
+collection!(ds::ZSet, ZSet, ds::ZSet::new());
 
 impl Value {
     pub fn as_str(&self) -> Option<&Vec<u8>> {

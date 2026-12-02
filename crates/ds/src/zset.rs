@@ -11,6 +11,22 @@ pub struct ZSet {
     order: SkipList,
 }
 
+impl Clone for ZSet {
+    fn clone(&self) -> Self {
+        let mut z = ZSet::new();
+        for (m, s) in self.order.iter() {
+            z.insert_or_update(m.clone(), s);
+        }
+        z
+    }
+}
+
+impl PartialEq for ZSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.scores == other.scores
+    }
+}
+
 impl ZSet {
     pub fn new() -> Self {
         Self::default()

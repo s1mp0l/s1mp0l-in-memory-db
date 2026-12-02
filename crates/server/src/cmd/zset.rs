@@ -141,7 +141,7 @@ pub fn zadd(ctx: &mut Ctx, argv: &[Bytes]) {
         i += 1;
     }
     let pairs = &argv[i..];
-    if pairs.is_empty() || pairs.len() % 2 != 0 {
+    if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
         return ctx.out.error(ERR_SYNTAX);
     }
     if nx && xx {
@@ -160,7 +160,7 @@ pub fn zadd(ctx: &mut Ctx, argv: &[Bytes]) {
             .error("ERR INCR option supports a single increment-element pair");
     }
     let mut parsed = Vec::with_capacity(pairs.len() / 2);
-    for p in pairs.chunks_exact(2) {
+    for p in pairs.as_chunks::<2>().0 {
         match parse_float(&p[0]) {
             Some(s) => parsed.push((s, &p[1])),
             None => return ctx.out.error(ERR_NOT_FLOAT),

@@ -1,5 +1,6 @@
 //! String and counter commands.
 
+use super::expire::{absolute_ms, err_invalid_expire};
 use super::{
     Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, MAX_STRING_LEN, parse_i64,
     wrong_args,
@@ -38,9 +39,22 @@ pub fn get(ctx: &mut Ctx, argv: &[Bytes]) {
     }
 }
 
+/// Write a string value: clears the TTL unless `keepttl`; a TTL in the past deletes the key.
+fn store(ctx: &mut Ctx, key: &[u8], v: Vec<u8>, when: Option<i64>, keepttl: bool) {
+    if keepttl {
+        ctx.db.set_keep_ttl(key, Value::Str(v));
+    } else {
+        ctx.db.insert(key, Value::Str(v), when.map(|w| w as u64));
+    }
+    if when.is_some_and(|w| w <= ctx.db.now() as i64) {
+        ctx.db.remove(key);
+    }
+}
+
 pub fn set(ctx: &mut Ctx, argv: &[Bytes]) {
-    let (mut nx, mut xx, mut get, mut keepttl, mut has_expire) =
-        (false, false, false, false, false);
+    let (mut nx, mut xx, mut get, mut keepttl) = (false, false, false, false);
+    let mut expire: Option<(i64, i64, i64)> = None; // (n, unit_ms, base)
+    let now = ctx.db.now() as i64;
     let mut i = 3;
     while i < argv.len() {
         let a = &argv[i];
@@ -51,30 +65,32 @@ pub fn set(ctx: &mut Ctx, argv: &[Bytes]) {
             xx = true;
         } else if is("GET") {
             get = true;
-        } else if is("KEEPTTL") && !has_expire {
+        } else if is("KEEPTTL") && expire.is_none() {
             keepttl = true;
         } else if (is("EX") || is("PX") || is("EXAT") || is("PXAT"))
             && !keepttl
-            && !has_expire
+            && expire.is_none()
             && i + 1 < argv.len()
         {
             let Some(n) = parse_i64(&argv[i + 1]) else {
                 return ctx.out.error(ERR_NOT_INT);
             };
-            let mult = if is("EX") || is("EXAT") { 1000 } else { 1 };
-            if n <= 0 || n.checked_mul(mult).is_none() {
-                return ctx.out.error("ERR invalid expire time in 'set' command");
-            }
-            has_expire = true;
+            let unit = if is("EX") || is("EXAT") { 1000 } else { 1 };
+            let base = if is("EX") || is("PX") { now } else { 0 };
+            expire = Some((n, unit, base));
             i += 1;
         } else {
             return ctx.out.error(ERR_SYNTAX);
         }
         i += 1;
     }
-    // TODO(stage 4): EX/PX/EXAT/PXAT are validated but not applied yet; plain SET
-    // (without KEEPTTL) must clear any existing TTL.
-    let _ = keepttl;
+    let when = match expire {
+        None => None,
+        Some((n, unit, base)) => match absolute_ms(n, unit, base) {
+            Some(w) if n > 0 => Some(w),
+            _ => return ctx.out.error(&err_invalid_expire(b"set")),
+        },
+    };
 
     let old = if get {
         match get_str(ctx.db, &argv[1]) {
@@ -93,12 +109,83 @@ pub fn set(ctx: &mut Ctx, argv: &[Bytes]) {
         }
         return;
     }
-    ctx.db.set(&argv[1], Value::Str(argv[2].to_vec()));
+    store(ctx, &argv[1], argv[2].to_vec(), when, keepttl);
     ctx.dirty += 1;
     if get {
         reply_opt(ctx.out, old.as_deref());
     } else {
         ctx.out.simple("OK");
+    }
+}
+
+fn setex_generic(ctx: &mut Ctx, argv: &[Bytes], unit: i64) {
+    let Some(n) = parse_i64(&argv[2]) else {
+        return ctx.out.error(ERR_NOT_INT);
+    };
+    let when = absolute_ms(n, unit, ctx.db.now() as i64).filter(|_| n > 0);
+    let Some(when) = when else {
+        return ctx.out.error(&err_invalid_expire(&argv[0]));
+    };
+    store(ctx, &argv[1], argv[3].to_vec(), Some(when), false);
+    ctx.dirty += 1;
+    ctx.out.simple("OK");
+}
+
+pub fn setex(ctx: &mut Ctx, argv: &[Bytes]) {
+    setex_generic(ctx, argv, 1000)
+}
+
+pub fn psetex(ctx: &mut Ctx, argv: &[Bytes]) {
+    setex_generic(ctx, argv, 1)
+}
+
+/// GETEX key [EX n | PX n | EXAT n | PXAT n | PERSIST]
+pub fn getex(ctx: &mut Ctx, argv: &[Bytes]) {
+    let now = ctx.db.now() as i64;
+    let mut when: Option<i64> = None;
+    let mut persist = false;
+    let mut i = 2;
+    while i < argv.len() {
+        let a = &argv[i];
+        let is = |s: &str| a.eq_ignore_ascii_case(s.as_bytes());
+        if is("PERSIST") && when.is_none() && !persist {
+            persist = true;
+        } else if (is("EX") || is("PX") || is("EXAT") || is("PXAT"))
+            && when.is_none()
+            && !persist
+            && i + 1 < argv.len()
+        {
+            let Some(n) = parse_i64(&argv[i + 1]) else {
+                return ctx.out.error(ERR_NOT_INT);
+            };
+            let unit = if is("EX") || is("EXAT") { 1000 } else { 1 };
+            let base = if is("EX") || is("PX") { now } else { 0 };
+            match absolute_ms(n, unit, base) {
+                Some(w) if n > 0 => when = Some(w),
+                _ => return ctx.out.error(&err_invalid_expire(b"getex")),
+            }
+            i += 1;
+        } else {
+            return ctx.out.error(ERR_SYNTAX);
+        }
+        i += 1;
+    }
+    let v = match get_str(ctx.db, &argv[1]) {
+        Err(WrongType) => return ctx.out.error(ERR_WRONGTYPE),
+        Ok(None) => return ctx.out.null(),
+        Ok(Some(v)) => v.clone(),
+    };
+    ctx.out.bulk(&v);
+    if let Some(w) = when {
+        if w <= now {
+            ctx.db.remove(&argv[1]);
+        } else {
+            ctx.db.set_expire(&argv[1], Some(w as u64));
+        }
+        ctx.dirty += 1;
+    } else if persist && ctx.db.expire_of(&argv[1]) != Some(None) {
+        ctx.db.set_expire(&argv[1], None);
+        ctx.dirty += 1;
     }
 }
 
@@ -277,7 +364,8 @@ fn incr_generic(ctx: &mut Ctx, key: &[u8], delta: i64) {
     let Some(new) = cur.checked_add(delta) else {
         return ctx.out.error("ERR increment or decrement would overflow");
     };
-    ctx.db.set(key, Value::Str(new.to_string().into_bytes()));
+    ctx.db
+        .set_keep_ttl(key, Value::Str(new.to_string().into_bytes()));
     ctx.dirty += 1;
     ctx.out.int(new);
 }
@@ -350,7 +438,7 @@ pub fn incrbyfloat(ctx: &mut Ctx, argv: &[Bytes]) {
     }
     let s = format_float(new).into_bytes();
     ctx.out.bulk(&s);
-    ctx.db.set(&argv[1], Value::Str(s));
+    ctx.db.set_keep_ttl(&argv[1], Value::Str(s));
     ctx.dirty += 1;
 }
 

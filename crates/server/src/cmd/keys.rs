@@ -49,9 +49,8 @@ fn rename_generic(ctx: &mut Ctx, argv: &[Bytes], nx: bool) {
     if nx && ctx.db.lookup_read(dst).is_some() {
         return ctx.out.int(0);
     }
-    // TODO(stage 4): carry the source TTL over to `dst`.
-    let v = ctx.db.remove(src).expect("checked above");
-    ctx.db.set(dst, v);
+    let (v, ttl) = ctx.db.take_with_ttl(src).expect("checked above");
+    ctx.db.insert(dst, v, ttl);
     ctx.dirty += 1;
     if nx {
         ctx.out.int(1);
@@ -221,16 +220,15 @@ pub fn copy(ctx: &mut Ctx, argv: &[Bytes]) {
             .out
             .error("ERR source and destination objects are the same");
     }
-    let Some(v) = ctx.db.lookup_read(src).cloned() else {
+    let Some((v, ttl)) = ctx.db.lookup_with_ttl(src) else {
         return ctx.out.int(0);
     };
-    // TODO(stage 4): copy the TTL too.
     let ok = if target == ctx.client.db {
         let exists = ctx.db.lookup_read(dst).is_some();
         if exists && !replace {
             false
         } else {
-            ctx.db.set(dst, v);
+            ctx.db.insert(dst, v, ttl);
             true
         }
     } else {
@@ -238,7 +236,7 @@ pub fn copy(ctx: &mut Ctx, argv: &[Bytes]) {
         if other.lookup_read(dst).is_some() && !replace {
             false
         } else {
-            other.set(dst, v);
+            other.insert(dst, v, ttl);
             true
         }
     };
@@ -266,9 +264,10 @@ pub fn move_(ctx: &mut Ctx, argv: &[Bytes]) {
     if other.lookup_read(key).is_some() {
         return ctx.out.int(0);
     }
-    // TODO(stage 4): move the TTL too.
-    let v = ctx.db.remove(key).expect("checked above");
-    ctx.other_db(target).expect("index validated").set(key, v);
+    let (v, ttl) = ctx.db.take_with_ttl(key).expect("checked above");
+    ctx.other_db(target)
+        .expect("index validated")
+        .insert(key, v, ttl);
     ctx.dirty += 1;
     ctx.out.int(1);
 }

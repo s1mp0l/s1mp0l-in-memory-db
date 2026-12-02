@@ -1,1 +1,3 @@
-//! Структуры данных (Dict, IntSet, SkipList, heap) появятся на этапах 3 и 5.
+//! Data structures: `Dict` (stage 3); IntSet, SkipList, heap come in stage 5.
+mod dict;
+pub use dict::{Dict, Mode};

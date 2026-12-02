@@ -155,7 +155,7 @@ fn dispatch_errors() {
         c.cmd(&["foo", "bar", "baz"]),
         err("ERR unknown command 'foo', with args beginning with: 'bar' 'baz' ")
     );
-    assert!(matches!(c.cmd(&["hello"]), R::Err(e) if e.starts_with("ERR unknown command")));
+    assert!(matches!(c.cmd(&["hello", "3"]), R::Err(e) if e.starts_with("NOPROTO")));
 }
 
 #[test]
@@ -801,4 +801,211 @@ fn keys_expire_on_their_own() {
     std::thread::sleep(Duration::from_millis(400));
     // Never read in between: the active cycle must have removed it.
     assert_eq!(c.cmd(&["dbsize"]), int(0));
+}
+
+fn strs(v: &[&str]) -> R {
+    arr(v.iter().map(|s| b(s)).collect())
+}
+
+const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+#[test]
+fn list_basic_and_autodelete() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["rpush", "l", "a", "b", "c"]), int(3));
+    assert_eq!(c.cmd(&["lpush", "l", "x", "y"]), int(5));
+    assert_eq!(
+        c.cmd(&["lrange", "l", "0", "-1"]),
+        strs(&["y", "x", "a", "b", "c"])
+    );
+    assert_eq!(
+        c.cmd(&["lrange", "l", "-100", "100"]),
+        strs(&["y", "x", "a", "b", "c"])
+    );
+    assert_eq!(c.cmd(&["lrange", "l", "3", "1"]), arr(vec![]));
+    assert_eq!(c.cmd(&["type", "l"]), R::Simple("list".into()));
+    assert_eq!(c.cmd(&["lindex", "l", "-1"]), b("c"));
+    assert_eq!(c.cmd(&["lindex", "l", "9"]), nil());
+    assert_eq!(c.cmd(&["lset", "l", "1", "X"]), ok());
+    assert_eq!(
+        c.cmd(&["lset", "l", "9", "X"]),
+        err("ERR index out of range")
+    );
+    assert_eq!(c.cmd(&["lset", "nokey", "0", "X"]), err("ERR no such key"));
+    assert_eq!(c.cmd(&["lpushx", "nokey", "a"]), int(0));
+    assert_eq!(c.cmd(&["exists", "nokey"]), int(0));
+    assert_eq!(c.cmd(&["linsert", "l", "before", "a", "i"]), int(6));
+    assert_eq!(c.cmd(&["linsert", "l", "after", "zz", "i"]), int(-1));
+    assert_eq!(
+        c.cmd(&["linsert", "l", "mid", "a", "i"]),
+        err("ERR syntax error")
+    );
+    assert_eq!(c.cmd(&["lrem", "l", "-1", "i"]), int(1));
+    assert_eq!(c.cmd(&["lpop", "l", "2"]), strs(&["y", "X"]));
+    assert_eq!(c.cmd(&["rpop", "l"]), b("c"));
+    assert_eq!(
+        c.cmd(&["lpop", "l", "-1"]),
+        err("ERR value is out of range, must be positive")
+    );
+    assert_eq!(c.cmd(&["lpop", "l", "0"]), arr(vec![]));
+    assert_eq!(c.cmd(&["ltrim", "l", "1", "1"]), ok());
+    assert_eq!(c.cmd(&["lrange", "l", "0", "-1"]), strs(&["b"]));
+    assert_eq!(c.cmd(&["lpop", "l", "5"]), strs(&["b"]));
+    assert_eq!(c.cmd(&["exists", "l"]), int(0));
+    assert_eq!(c.cmd(&["lpop", "l"]), nil());
+    assert_eq!(c.cmd(&["lpop", "l", "1"]), R::Arr(None));
+    assert_eq!(c.cmd(&["rpush", "t", "a", "b"]), int(2));
+    assert_eq!(c.cmd(&["ltrim", "t", "5", "9"]), ok());
+    assert_eq!(c.cmd(&["exists", "t"]), int(0));
+}
+
+#[test]
+fn list_move_pos_and_wrongtype() {
+    let mut c = Client::new();
+    c.cmd(&["rpush", "s", "a", "b", "c", "a", "b", "a"]);
+    assert_eq!(c.cmd(&["lpos", "s", "a"]), int(0));
+    assert_eq!(c.cmd(&["lpos", "s", "a", "rank", "-1"]), int(5));
+    assert_eq!(
+        c.cmd(&["lpos", "s", "a", "count", "0"]),
+        arr(vec![int(0), int(3), int(5)])
+    );
+    assert_eq!(
+        c.cmd(&["lpos", "s", "a", "count", "2", "maxlen", "4"]),
+        arr(vec![int(0), int(3)])
+    );
+    assert_eq!(c.cmd(&["lpos", "s", "zz"]), nil());
+    assert!(matches!(c.cmd(&["lpos", "s", "a", "rank", "0"]), R::Err(_)));
+    assert_eq!(c.cmd(&["lmove", "s", "d", "left", "right"]), b("a"));
+    assert_eq!(c.cmd(&["rpoplpush", "s", "d"]), b("a"));
+    assert_eq!(c.cmd(&["lrange", "d", "0", "-1"]), strs(&["a", "a"]));
+    assert_eq!(c.cmd(&["lmove", "d", "d", "left", "right"]), b("a"));
+    assert_eq!(
+        c.cmd(&["lmove", "s", "d", "up", "right"]),
+        err("ERR syntax error")
+    );
+    assert_eq!(c.cmd(&["lmove", "nokey", "d", "left", "right"]), nil());
+    c.cmd(&["rpush", "one", "x"]);
+    assert_eq!(c.cmd(&["rpoplpush", "one", "one"]), b("x"));
+    assert_eq!(c.cmd(&["lrange", "one", "0", "-1"]), strs(&["x"]));
+    c.cmd(&["set", "str", "v"]);
+    assert_eq!(
+        c.cmd(&["lmove", "s", "str", "left", "left"]),
+        err(WRONGTYPE)
+    );
+    assert_eq!(c.cmd(&["llen", "s"]), int(4));
+    assert_eq!(c.cmd(&["lpush", "str", "a"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["get", "s"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["hget", "s", "f"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["lrange", "s", "a", "1"]), err(NOT_INT));
+    // keyspace: rename/copy/scan type
+    assert_eq!(c.cmd(&["copy", "s", "s2"]), int(1));
+    assert_eq!(c.cmd(&["rename", "s2", "s3"]), ok());
+    assert_eq!(
+        c.cmd(&["lrange", "s3", "0", "-1"]),
+        c.cmd(&["lrange", "s", "0", "-1"])
+    );
+    let R::Arr(Some(r)) = c.cmd(&["scan", "0", "type", "list", "count", "100"]) else {
+        panic!()
+    };
+    assert_eq!(sorted(r[1].clone()), vec!["d", "one", "s", "s3"]);
+}
+
+#[test]
+fn hash_commands() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["hset", "h", "a", "1", "b", "2"]), int(2));
+    assert_eq!(c.cmd(&["hset", "h", "a", "3", "c", "4"]), int(1));
+    assert_eq!(
+        c.cmd(&["hset", "h", "a"]),
+        err("ERR wrong number of arguments for 'hset' command")
+    );
+    assert_eq!(c.cmd(&["type", "h"]), R::Simple("hash".into()));
+    assert_eq!(c.cmd(&["hget", "h", "a"]), b("3"));
+    assert_eq!(c.cmd(&["hget", "h", "zz"]), nil());
+    assert_eq!(
+        c.cmd(&["hmget", "h", "a", "zz", "c"]),
+        arr(vec![b("3"), nil(), b("4")])
+    );
+    assert_eq!(c.cmd(&["hlen", "h"]), int(3));
+    assert_eq!(c.cmd(&["hexists", "h", "b"]), int(1));
+    assert_eq!(c.cmd(&["hstrlen", "h", "a"]), int(1));
+    assert_eq!(sorted(c.cmd(&["hkeys", "h"])), vec!["a", "b", "c"]);
+    assert_eq!(sorted(c.cmd(&["hvals", "h"])), vec!["2", "3", "4"]);
+    let R::Arr(Some(all)) = c.cmd(&["hgetall", "h"]) else {
+        panic!()
+    };
+    assert_eq!(all.len(), 6);
+    assert_eq!(c.cmd(&["hsetnx", "h", "a", "9"]), int(0));
+    assert_eq!(c.cmd(&["hsetnx", "h", "n", "9"]), int(1));
+    assert_eq!(c.cmd(&["hincrby", "h", "a", "5"]), int(8));
+    assert_eq!(c.cmd(&["hincrby", "h", "new", "-2"]), int(-2));
+    assert_eq!(c.cmd(&["hincrby", "h", "a", "x"]), err(NOT_INT));
+    c.cmd(&["hset", "h", "s", "abc"]);
+    assert_eq!(
+        c.cmd(&["hincrby", "h", "s", "1"]),
+        err("ERR hash value is not an integer")
+    );
+    assert_eq!(c.cmd(&["hincrbyfloat", "h", "f", "1.5"]), b("1.5"));
+    assert_eq!(c.cmd(&["hincrbyfloat", "h", "f", "1.5"]), b("3"));
+    assert_eq!(
+        c.cmd(&["hincrbyfloat", "h", "s", "1"]),
+        err("ERR hash value is not a float")
+    );
+    c.cmd(&["hset", "h", "m", "9223372036854775807"]);
+    assert_eq!(
+        c.cmd(&["hincrby", "h", "m", "1"]),
+        err("ERR increment or decrement would overflow")
+    );
+    let R::Arr(Some(r)) = c.cmd(&["hrandfield", "h", "-10"]) else {
+        panic!()
+    };
+    assert_eq!(r.len(), 10);
+    let R::Arr(Some(r)) = c.cmd(&["hrandfield", "h", "100", "withvalues"]) else {
+        panic!()
+    };
+    assert_eq!(r.len(), 2 * 8);
+    let R::Arr(Some(r)) = c.cmd(&["hscan", "h", "0", "match", "a", "novalues"]) else {
+        panic!()
+    };
+    assert_eq!(r[0], b("0"));
+    assert_eq!(r[1], strs(&["a"]));
+    assert_eq!(c.cmd(&["hdel", "h", "a", "b", "zz"]), int(2));
+    assert_eq!(c.cmd(&["set", "str", "x"]), ok());
+    assert_eq!(c.cmd(&["hset", "str", "a", "b"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["lpush", "h", "a"]), err(WRONGTYPE));
+    // deleting the last field deletes the key; failed HINCRBY must not create one
+    assert_eq!(c.cmd(&["hset", "e", "f", "v"]), int(1));
+    assert_eq!(c.cmd(&["hdel", "e", "f"]), int(1));
+    assert_eq!(c.cmd(&["exists", "e"]), int(0));
+    assert_eq!(c.cmd(&["hincrby", "e2", "f", "x"]), err(NOT_INT));
+    assert_eq!(c.cmd(&["exists", "e2"]), int(0));
+    assert_eq!(c.cmd(&["hgetall", "e"]), arr(vec![]));
+}
+
+#[test]
+fn lmpop_and_memory_usage() {
+    let mut c = Client::new();
+    c.cmd(&["rpush", "m2", "a", "b", "c"]);
+    assert_eq!(
+        c.cmd(&["lmpop", "2", "m1", "m2", "right", "count", "2"]),
+        arr(vec![b("m2"), strs(&["c", "b"])])
+    );
+    assert_eq!(
+        c.cmd(&["lmpop", "1", "m2", "left"]),
+        arr(vec![b("m2"), strs(&["a"])])
+    );
+    assert_eq!(c.cmd(&["lmpop", "1", "m2", "left"]), R::Arr(None));
+    assert_eq!(c.cmd(&["exists", "m2"]), int(0));
+    assert_eq!(
+        c.cmd(&["lmpop", "0", "m2", "left"]),
+        err("ERR numkeys should be greater than 0")
+    );
+    assert_eq!(c.cmd(&["lmpop", "1", "m2", "up"]), err("ERR syntax error"));
+    assert_eq!(
+        c.cmd(&["lmpop", "1", "m2", "left", "count", "0"]),
+        err("ERR count should be greater than 0")
+    );
+    c.cmd(&["hset", "h", "a", "b"]);
+    assert!(matches!(c.cmd(&["memory", "usage", "h"]), R::Int(n) if n > 0));
+    assert_eq!(c.cmd(&["memory", "usage", "nokey"]), nil());
 }

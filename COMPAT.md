@@ -75,3 +75,16 @@ Deviations: `HSCAN` returns the whole hash with cursor 0 in one call (COUNT is v
 NOVALUES work); `HGETALL` order is the `HashMap` order; `LREM`/`LINSERT`/`LSET` are O(n) on `VecDeque`;
 `unit/scan` still aborts at its first `SADD` (needs sets). `LMPOP` has no static key range in the command table
 (movable keys).
+
+### Stage 5: sets
+
+`Value::Set` is `SetRepr::{Int(IntSet), Hash(HashSet<Bytes>)}`: an IntSet while every member is a canonical
+i64 and there are at most 512, converted one way to a HashSet otherwise. Implemented: `SADD`, `SREM`,
+`SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP [count]`, `SRANDMEMBER [±count]`, `SMOVE`, `SINTER`,
+`SINTERCARD`, `SUNION`, `SDIFF`, the three `*STORE` variants and `SSCAN`. `unit/type/set` passes, and
+`unit/scan` now runs to the end (previously blocked on `SADD`); string/incr/keyspace/expire/list/hash still pass.
+Skipped: `SMOVE only notify dstset ...` (needs `WATCH`/`MULTI`, stage 7); the `DEBUG RELOAD`/long-chain
+tests are ignored by tag. Deviations: `SSCAN` returns the whole set at cursor 0 in one call (COUNT validated,
+then ignored); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
+(IntSets come out sorted); there is no `OBJECT ENCODING` (encoding assertions run with `--ignore-encoding`);
+the Hash form has no listpack stage.

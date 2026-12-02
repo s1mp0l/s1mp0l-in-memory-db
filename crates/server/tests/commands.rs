@@ -1009,3 +1009,169 @@ fn lmpop_and_memory_usage() {
     assert!(matches!(c.cmd(&["memory", "usage", "h"]), R::Int(n) if n > 0));
     assert_eq!(c.cmd(&["memory", "usage", "nokey"]), nil());
 }
+
+#[test]
+fn set_basic_commands() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["sadd", "s", "1", "2", "2", "x"]), int(3));
+    assert_eq!(c.cmd(&["sadd", "s", "x"]), int(0));
+    assert_eq!(c.cmd(&["scard", "s"]), int(3));
+    assert_eq!(c.cmd(&["type", "s"]), R::Simple("set".into()));
+    assert_eq!(sorted(c.cmd(&["smembers", "s"])), ["1", "2", "x"]);
+    assert_eq!(c.cmd(&["sismember", "s", "x"]), int(1));
+    assert_eq!(c.cmd(&["sismember", "s", "01"]), int(0));
+    assert_eq!(
+        c.cmd(&["smismember", "s", "1", "9", "x"]),
+        arr(vec![int(1), int(0), int(1)])
+    );
+    assert_eq!(c.cmd(&["srem", "s", "1", "nope"]), int(1));
+    assert_eq!(c.cmd(&["srem", "s", "2", "x"]), int(2));
+    assert_eq!(c.cmd(&["exists", "s"]), int(0));
+    assert_eq!(c.cmd(&["srem", "s", "x"]), int(0));
+    assert_eq!(c.cmd(&["smembers", "s"]), arr(vec![]));
+    // intset -> hash conversion keeps members (non-integer, and > 512 entries)
+    for i in 0..600 {
+        c.cmd(&["sadd", "big", &i.to_string()]);
+    }
+    assert_eq!(c.cmd(&["scard", "big"]), int(600));
+    assert_eq!(c.cmd(&["sismember", "big", "599"]), int(1));
+    assert_eq!(c.cmd(&["srem", "big", "0"]), int(1));
+    assert_eq!(c.cmd(&["sismember", "big", "0"]), int(0));
+    // wrong type
+    c.cmd(&["set", "str", "v"]);
+    let wt = err("WRONGTYPE Operation against a key holding the wrong kind of value");
+    for cmd in [
+        &["sadd", "str", "a"][..],
+        &["srem", "str", "a"],
+        &["sismember", "str", "a"],
+        &["smembers", "str"],
+        &["scard", "str"],
+        &["spop", "str"],
+        &["srandmember", "str"],
+        &["sscan", "str", "0"],
+        &["sinter", "str"],
+        &["sunion", "s", "str"],
+        &["sdiff", "str", "s"],
+    ] {
+        assert_eq!(c.cmd(cmd), wt, "{cmd:?}");
+    }
+    c.cmd(&["sadd", "s", "a"]);
+    assert_eq!(c.cmd(&["lpush", "s", "a"]), wt);
+}
+
+#[test]
+fn set_spop_srandmember() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["spop", "nope"]), nil());
+    assert_eq!(c.cmd(&["spop", "nope", "3"]), arr(vec![]));
+    assert_eq!(c.cmd(&["srandmember", "nope"]), nil());
+    assert_eq!(c.cmd(&["srandmember", "nope", "-3"]), arr(vec![]));
+    c.cmd(&["sadd", "s", "a", "b", "c", "d", "e"]);
+    assert_eq!(c.cmd(&["spop", "s", "0"]), arr(vec![]));
+    assert_eq!(c.cmd(&["scard", "s"]), int(5));
+    assert_eq!(
+        c.cmd(&["spop", "s", "-1"]),
+        err("ERR value is out of range, must be positive")
+    );
+    assert_eq!(c.cmd(&["spop", "s", "x"]), err(NOT_INT));
+    assert_eq!(c.cmd(&["srandmember", "s", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["srandmember", "s", "-9223372036854775808"]),
+        err("ERR value is out of range")
+    );
+    assert_eq!(
+        sorted(c.cmd(&["srandmember", "s", "10"])),
+        ["a", "b", "c", "d", "e"]
+    );
+    let R::Arr(Some(r)) = c.cmd(&["srandmember", "s", "-12"]) else {
+        panic!()
+    };
+    assert_eq!(r.len(), 12);
+    assert_eq!(sorted(c.cmd(&["srandmember", "s", "3"])).len(), 3);
+    assert_eq!(c.cmd(&["scard", "s"]), int(5));
+    assert_eq!(sorted(c.cmd(&["spop", "s", "2"])).len(), 2);
+    assert_eq!(c.cmd(&["scard", "s"]), int(3));
+    assert!(matches!(c.cmd(&["spop", "s"]), R::Bulk(Some(_))));
+    assert_eq!(sorted(c.cmd(&["spop", "s", "100"])).len(), 2);
+    assert_eq!(c.cmd(&["exists", "s"]), int(0));
+}
+
+#[test]
+fn set_smove_and_algebra() {
+    let mut c = Client::new();
+    c.cmd(&["sadd", "a", "1", "2", "3", "x"]);
+    c.cmd(&["sadd", "b", "2", "3", "4"]);
+    c.cmd(&["sadd", "c", "3", "x", "9"]);
+    assert_eq!(sorted(c.cmd(&["sinter", "a", "b"])), ["2", "3"]);
+    assert_eq!(sorted(c.cmd(&["sinter", "a", "b", "c"])), ["3"]);
+    assert_eq!(c.cmd(&["sinter", "a", "none"]), arr(vec![]));
+    assert_eq!(
+        sorted(c.cmd(&["sunion", "b", "c", "none"])),
+        ["2", "3", "4", "9", "x"]
+    );
+    assert_eq!(sorted(c.cmd(&["sdiff", "a", "b", "c"])), ["1"]);
+    assert_eq!(c.cmd(&["sdiff", "none", "a"]), arr(vec![]));
+    assert_eq!(sorted(c.cmd(&["sdiff", "a"])), ["1", "2", "3", "x"]);
+    assert_eq!(c.cmd(&["sintercard", "2", "a", "b"]), int(2));
+    assert_eq!(c.cmd(&["sintercard", "2", "a", "b", "limit", "1"]), int(1));
+    assert_eq!(c.cmd(&["sintercard", "2", "a", "none"]), int(0));
+    assert_eq!(
+        c.cmd(&["sintercard", "0", "a"]),
+        err("ERR numkeys should be greater than 0")
+    );
+    assert_eq!(
+        c.cmd(&["sintercard", "3", "a", "b"]),
+        err("ERR Number of keys can't be greater than number of args")
+    );
+    assert_eq!(
+        c.cmd(&["sintercard", "1", "a", "limit", "-1"]),
+        err("ERR LIMIT can't be negative")
+    );
+    assert_eq!(
+        c.cmd(&["sintercard", "1", "a", "bar"]),
+        err("ERR syntax error")
+    );
+    c.cmd(&["set", "dst", "str"]);
+    assert_eq!(c.cmd(&["sinterstore", "dst", "a", "b"]), int(2));
+    assert_eq!(sorted(c.cmd(&["smembers", "dst"])), ["2", "3"]);
+    assert_eq!(c.cmd(&["sunionstore", "dst", "a", "b"]), int(5));
+    assert_eq!(c.cmd(&["sdiffstore", "dst", "a", "a"]), int(0));
+    assert_eq!(c.cmd(&["exists", "dst"]), int(0));
+    assert_eq!(c.cmd(&["sinterstore", "dst", "a", "none"]), int(0));
+    // destination may be a source
+    assert_eq!(c.cmd(&["sinterstore", "a", "a", "b"]), int(2));
+    assert_eq!(sorted(c.cmd(&["smembers", "a"])), ["2", "3"]);
+    // smove
+    assert_eq!(c.cmd(&["smove", "a", "b", "2"]), int(1));
+    assert_eq!(c.cmd(&["smove", "a", "b", "2"]), int(0));
+    assert_eq!(c.cmd(&["smove", "a", "a", "3"]), int(1));
+    assert_eq!(c.cmd(&["smove", "a", "new", "3"]), int(1));
+    assert_eq!(c.cmd(&["exists", "a"]), int(0));
+    assert_eq!(c.cmd(&["smove", "none", "new", "3"]), int(0));
+    c.cmd(&["set", "str", "v"]);
+    let wt = err("WRONGTYPE Operation against a key holding the wrong kind of value");
+    assert_eq!(c.cmd(&["smove", "b", "str", "2"]), wt);
+    assert_eq!(c.cmd(&["smove", "str", "b", "2"]), wt);
+    assert_eq!(c.cmd(&["sinter", "none", "str"]), wt);
+    assert_eq!(c.cmd(&["sinter", "b", "str"]), wt);
+}
+
+#[test]
+fn set_sscan() {
+    let mut c = Client::new();
+    c.cmd(&["sadd", "s", "foo", "bar", "10"]);
+    let R::Arr(Some(r)) = c.cmd(&["sscan", "s", "0", "match", "b*", "count", "5"]) else {
+        panic!()
+    };
+    assert_eq!(r[0], b("0"));
+    assert_eq!(r[1], arr(vec![b("bar")]));
+    assert_eq!(
+        c.cmd(&["sscan", "none", "0"]),
+        arr(vec![b("0"), arr(vec![])])
+    );
+    assert_eq!(c.cmd(&["sscan", "s", "x"]), err("ERR invalid cursor"));
+    assert_eq!(
+        c.cmd(&["sscan", "s", "0", "count", "0"]),
+        err("ERR syntax error")
+    );
+}

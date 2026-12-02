@@ -14,5 +14,7 @@
 /List of various encodings
 /Unblock fairness
 /RESP3
-/MGET against non-string key
-/COPY basic usage for (.*set|stream)
+/COPY basic usage for (zset|stream)
+/BZ(M)?POP
+/BZ(POP|MPOP)(MIN|MAX)?
+/SMOVE only notify dstset

@@ -64,3 +64,16 @@ No p99 collapse: p50/p95/p99 are unchanged, only the average rises 12% and the m
 (89 ms, a single outlier). The 42 ms p99 is present in the baseline too (50 connections on a
 single thread with the benchmark and server on the same VM, not caused by expiry); it is not
 analysed further here.
+
+## Сравнение с настоящим Redis (после этапа 4)
+
+`redis-benchmark -t set,get -n 1000000 -c 50 -q`, сервер и клиент на одной машине (2 vCPU, loopback), сборка `--release`, Redis 7.2.4 без персистентности. Один прогон, поэтому разница в несколько процентов — шум; клиент делит ядра с сервером.
+
+| Сервер | P | SET, req/s | GET, req/s | p50 SET/GET, мс |
+| --- | --- | --- | --- | --- |
+| rudis (порт 6380) | 1 | 35 405 | 37 869 | 0.455 / 0.415 |
+| Redis 7.2.4 | 1 | 34 597 | 33 114 | 0.455 / 0.479 |
+| rudis | 16 | 372 856 | 430 107 | 0.903 / 0.695 |
+| Redis 7.2.4 | 16 | 355 366 | 372 578 | 1.071 / 0.839 |
+
+При `-P 1` упор в системные вызовы и loopback, поэтому цифры почти равны. p99 и максимум в этих прогонах не снимались (`-q` их не печатает); `strace -c` не запускался.

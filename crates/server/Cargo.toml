@@ -1,0 +1,12 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+mio = { version = "1", features = ["os-poll", "net"] }
+resp = { path = "../resp" }
+signal-hook = "0.3"
+slab = "0.4"
+socket2 = "0.5"

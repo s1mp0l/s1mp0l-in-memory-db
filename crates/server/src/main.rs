@@ -1,6 +1,9 @@
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::thread;
+mod cmd;
+mod net;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 const DEFAULT_PORT: u16 = 6380;
 
@@ -20,30 +23,15 @@ fn parse_port() -> u16 {
     DEFAULT_PORT
 }
 
-/// Этап 0: один read == одна команда (намеренно наивно, убирается на этапе 1).
-fn handle(mut stream: TcpStream) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                if buf[..n].windows(4).any(|w| w.eq_ignore_ascii_case(b"PING"))
-                    && stream.write_all(b"+PONG\r\n").is_err()
-                {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 fn main() -> std::io::Result<()> {
     let port = parse_port();
-    // std on Unix sets SO_REUSEADDR itself in TcpListener::bind.
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("rudis listening on 127.0.0.1:{port}");
-    for stream in listener.incoming().flatten() {
-        thread::spawn(move || handle(stream));
-    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = net::event_loop::bind(addr)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
+    eprintln!("rudis listening on {addr}");
+    net::event_loop::EventLoop::new(listener)?.run(&stop)?;
+    eprintln!("rudis: shutting down");
     Ok(())
 }

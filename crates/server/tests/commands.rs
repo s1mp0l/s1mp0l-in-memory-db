@@ -691,3 +691,114 @@ fn copy_move_substr() {
     assert_eq!(c.cmd(&["dbsize"]), int(2));
     assert_eq!(c.cmd(&["function", "flush"]), ok());
 }
+
+#[test]
+fn scan_walks_all_keys_with_match_count_type() {
+    let mut c = Client::new();
+    for i in 0..500 {
+        c.cmd(&["set", &format!("key:{i}"), "v"]);
+    }
+    for i in 0..20 {
+        c.cmd(&["set", &format!("other:{i}"), "v"]);
+    }
+    let walk = |c: &mut Client, extra: &[&str]| {
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = "0".to_string();
+        loop {
+            let mut args = vec!["scan", cursor.as_str()];
+            args.extend_from_slice(extra);
+            let R::Arr(Some(r)) = c.cmd(&args) else {
+                panic!("bad scan reply")
+            };
+            let R::Bulk(Some(cur)) = &r[0] else { panic!() };
+            let R::Arr(Some(keys)) = &r[1] else { panic!() };
+            for k in keys {
+                let R::Bulk(Some(k)) = k else { panic!() };
+                seen.insert(k.clone());
+            }
+            cursor = String::from_utf8(cur.clone()).unwrap();
+            if cursor == "0" {
+                return seen;
+            }
+        }
+    };
+    assert_eq!(walk(&mut c, &[]).len(), 520);
+    assert_eq!(walk(&mut c, &["COUNT", "7"]).len(), 520);
+    assert_eq!(walk(&mut c, &["MATCH", "other:*"]).len(), 20);
+    assert_eq!(walk(&mut c, &["TYPE", "string"]).len(), 520);
+    assert_eq!(walk(&mut c, &["TYPE", "list"]).len(), 0);
+    assert_eq!(c.cmd(&["scan", "abc"]), err("ERR invalid cursor"));
+    assert_eq!(c.cmd(&["scan", "0", "COUNT", "0"]), err("ERR syntax error"));
+    assert_eq!(c.cmd(&["scan", "0", "FOO"]), err("ERR syntax error"));
+    let R::Arr(Some(k)) = c.cmd(&["keys", "key:*"]) else {
+        panic!()
+    };
+    assert_eq!(k.len(), 500);
+    assert!(matches!(c.cmd(&["randomkey"]), R::Bulk(Some(_))));
+}
+
+#[test]
+fn ttl_commands() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["ttl", "k"]), int(-2));
+    c.cmd(&["set", "k", "v"]);
+    assert_eq!(c.cmd(&["ttl", "k"]), int(-1));
+    assert_eq!(c.cmd(&["pexpiretime", "k"]), int(-1));
+    assert_eq!(c.cmd(&["expire", "k", "100"]), int(1));
+    assert_eq!(c.cmd(&["ttl", "k"]), int(100));
+    assert_eq!(c.cmd(&["expire", "k", "50", "NX"]), int(0));
+    assert_eq!(c.cmd(&["expire", "k", "50", "GT"]), int(0));
+    assert_eq!(c.cmd(&["expire", "k", "50", "LT"]), int(1));
+    assert_eq!(c.cmd(&["expire", "k", "50", "XX", "GT"]), int(0));
+    assert_eq!(
+        c.cmd(&["expire", "k", "50", "NX", "XX"]),
+        err("ERR NX and XX, GT or LT options at the same time are not compatible")
+    );
+    assert_eq!(c.cmd(&["expire", "nokey", "5"]), int(0));
+    // INCR and SETRANGE keep the TTL, plain SET and GETSET drop it.
+    c.cmd(&["set", "n", "1", "EX", "100"]);
+    c.cmd(&["incr", "n"]);
+    assert_eq!(c.cmd(&["ttl", "n"]), int(100));
+    c.cmd(&["set", "n", "1", "KEEPTTL"]);
+    assert_eq!(c.cmd(&["ttl", "n"]), int(100));
+    c.cmd(&["set", "n", "1"]);
+    assert_eq!(c.cmd(&["ttl", "n"]), int(-1));
+    // RENAME / COPY / MOVE carry the TTL.
+    c.cmd(&["set", "a", "1", "PX", "100000"]);
+    c.cmd(&["rename", "a", "b"]);
+    assert_eq!(c.cmd(&["ttl", "a"]), int(-2));
+    assert_eq!(c.cmd(&["ttl", "b"]), int(100));
+    c.cmd(&["copy", "b", "c"]);
+    assert_eq!(c.cmd(&["ttl", "c"]), int(100));
+    c.cmd(&["move", "b", "1"]);
+    c.cmd(&["select", "1"]);
+    assert_eq!(c.cmd(&["ttl", "b"]), int(100));
+    c.cmd(&["select", "0"]);
+    // PERSIST, GETEX, non-positive expire deletes.
+    assert_eq!(c.cmd(&["persist", "c"]), int(1));
+    assert_eq!(c.cmd(&["persist", "c"]), int(0));
+    assert_eq!(c.cmd(&["getex", "c", "EX", "100"]), b("1"));
+    assert_eq!(c.cmd(&["ttl", "c"]), int(100));
+    assert_eq!(c.cmd(&["getex", "c", "PERSIST"]), b("1"));
+    assert_eq!(c.cmd(&["ttl", "c"]), int(-1));
+    assert_eq!(c.cmd(&["expire", "c", "-1"]), int(1));
+    assert_eq!(c.cmd(&["exists", "c"]), int(0));
+    assert_eq!(
+        c.cmd(&["setex", "e", "0", "v"]),
+        err("ERR invalid expire time in 'setex' command")
+    );
+    assert_eq!(c.cmd(&["psetex", "e", "100000", "v"]), ok());
+    assert_eq!(c.cmd(&["ttl", "e"]), int(100));
+}
+
+#[test]
+fn keys_expire_on_their_own() {
+    let mut c = Client::new();
+    c.cmd(&["set", "a", "1", "PX", "150"]);
+    c.cmd(&["set", "b", "1"]);
+    assert_eq!(c.cmd(&["pexpireat", "b", "1"]), int(1));
+    assert_eq!(c.cmd(&["exists", "b"]), int(0));
+    std::thread::sleep(Duration::from_millis(400));
+    // Never read in between: the active cycle must have removed it.
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+}

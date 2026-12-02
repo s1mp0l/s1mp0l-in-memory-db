@@ -1,5 +1,6 @@
 //! Command table, dispatch and the per-command context.
 
+mod expire;
 mod keys;
 mod server;
 mod string;
@@ -54,8 +55,6 @@ pub struct Ctx<'a> {
     pub after: &'a mut [Db],
     pub out: &'a mut BytesMut,
     pub client: &'a mut ClientState,
-    #[allow(dead_code)] // used by TTL (stage 4)
-    pub now_ms: u64,
     #[allow(dead_code)] // used by persistence / replication (later stages)
     pub dirty: u64,
     pub effects: Vec<Effect>,
@@ -138,6 +137,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("incrby", 3, WM, ONE, string::incrby),
     spec("decrby", 3, WM, ONE, string::decrby),
     spec("incrbyfloat", 3, WM, ONE, string::incrbyfloat),
+    // expiry
+    spec("expire", -3, W, ONE, expire::expire),
+    spec("pexpire", -3, W, ONE, expire::pexpire),
+    spec("expireat", -3, W, ONE, expire::expireat),
+    spec("pexpireat", -3, W, ONE, expire::pexpireat),
+    spec("ttl", 2, R, ONE, expire::ttl),
+    spec("pttl", 2, R, ONE, expire::pttl),
+    spec("expiretime", 2, R, ONE, expire::expiretime),
+    spec("pexpiretime", 2, R, ONE, expire::pexpiretime),
+    spec("persist", 2, W, ONE, expire::persist),
+    spec("setex", 4, WM, ONE, string::setex),
+    spec("psetex", 4, WM, ONE, string::psetex),
+    spec("getex", -2, W, ONE, string::getex),
     // keys
     spec("del", -2, W, ALL, keys::del),
     spec("unlink", -2, W, ALL, keys::del),
@@ -152,10 +164,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("flushdb", -1, W, NOKEY, keys::flushdb),
     spec("flushall", -1, W, NOKEY, keys::flushall),
     spec("keys", 2, R, NOKEY, keys::keys),
+    spec("scan", -2, R, NOKEY, keys::scan),
     spec("select", 2, CmdFlags::empty(), NOKEY, server::select),
     // server
     spec("ping", -1, R, NOKEY, server::ping),
     spec("echo", 2, R, NOKEY, server::echo),
+    spec("time", 1, R, NOKEY, server::time),
     spec("command", -1, R, NOKEY, server::command),
     spec("config", -2, A, NOKEY, server::config),
     spec("info", -1, R, NOKEY, server::info),
@@ -266,7 +280,6 @@ pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
         after: &mut [],
         out: &mut out,
         client,
-        now_ms: 0,
         dirty: 0,
         effects: Vec::new(),
     };

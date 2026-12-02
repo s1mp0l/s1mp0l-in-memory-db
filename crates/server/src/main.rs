@@ -1,3 +1,4 @@
+mod clock;
 mod cmd;
 mod db;
 mod glob;

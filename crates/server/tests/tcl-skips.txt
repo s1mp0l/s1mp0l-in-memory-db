@@ -1,17 +1,11 @@
-/GETEX
-/volatile
 /SETBIT
 /GETBIT
 /LCS
 /propagate
-/Extended SET (EX|PX|EXAT|PXAT|using multiple)
 /non-string key
 /wrong type
 /wrong key type
 /holding a list
-/COPY (basic usage for (list|.*set|.*hash|stream)|can copy key expire|does not create an expire)
-/MOVE can move key expire
-/MOVE does not create an expire
-/RENAME with volatile
-/DEL against expired
+/COPY basic usage for (list|.*set|.*hash|stream)
 /MOVE (basic usage|against key existing)
+/EXPIRE - write on expire should work

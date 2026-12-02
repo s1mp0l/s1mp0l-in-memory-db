@@ -154,3 +154,12 @@ pub fn function(ctx: &mut Ctx, argv: &[Bytes]) {
         unknown_sub(ctx, argv, "function");
     }
 }
+
+pub fn time(ctx: &mut Ctx, _argv: &[Bytes]) {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    ctx.out.array_len(2);
+    ctx.out.bulk(d.as_secs().to_string().as_bytes());
+    ctx.out.bulk(d.subsec_micros().to_string().as_bytes());
+}

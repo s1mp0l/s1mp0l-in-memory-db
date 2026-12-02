@@ -1,4 +1,5 @@
 use super::conn::Conn;
+use crate::clock::{Clock, SystemClock};
 use crate::cmd::{CommandTable, Ctx, Effect};
 use crate::db::{Db, NUM_DBS};
 use bytes::{Buf, BytesMut};
@@ -10,8 +11,13 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Period of the background tick (incremental rehash of idle tables).
+const CRON_INTERVAL: Duration = Duration::from_millis(100);
+const REHASH_BUDGET: Duration = Duration::from_millis(1);
+/// Max time per tick spent on active expiry (25% of the 100 ms period).
+const EXPIRE_BUDGET: Duration = Duration::from_millis(25);
 const LISTENER: Token = Token(0);
 const READ_CHUNK: usize = 16 * 1024;
 /// Max bytes read from one connection per event (fairness).
@@ -34,7 +40,8 @@ pub struct EventLoop {
     conns: Slab<Conn>,
     dbs: Vec<Db>,
     table: CommandTable,
-    now_ms: u64,
+    clock: Box<dyn Clock>,
+    last_cron: Instant,
     pending_writes: Vec<usize>,
     resume: Vec<usize>,
     to_close: Vec<usize>,
@@ -54,7 +61,11 @@ pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 impl EventLoop {
-    pub fn new(mut listener: TcpListener) -> io::Result<Self> {
+    pub fn new(listener: TcpListener) -> io::Result<Self> {
+        Self::with_clock(listener, Box::new(SystemClock))
+    }
+
+    pub fn with_clock(mut listener: TcpListener, clock: Box<dyn Clock>) -> io::Result<Self> {
         let poll = Poll::new()?;
         poll.registry()
             .register(&mut listener, LISTENER, Interest::READABLE)?;
@@ -64,7 +75,8 @@ impl EventLoop {
             conns: Slab::new(),
             dbs: (0..NUM_DBS).map(|_| Db::new()).collect(),
             table: CommandTable::new(),
-            now_ms: 0,
+            clock,
+            last_cron: Instant::now(),
             pending_writes: Vec::new(),
             resume: Vec::new(),
             to_close: Vec::new(),
@@ -77,7 +89,7 @@ impl EventLoop {
         while !stop.load(Ordering::Relaxed) {
             // Do not sleep while some connection still has unprocessed input.
             let timeout = if self.resume.is_empty() {
-                Duration::from_millis(200)
+                CRON_INTERVAL.saturating_sub(self.last_cron.elapsed())
             } else {
                 Duration::ZERO
             };
@@ -87,9 +99,7 @@ impl EventLoop {
                 Err(e) => return Err(e),
             }
 
-            self.now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
+            self.refresh_time();
             let mut accept = false;
             ready.clear();
             for ev in events.iter() {
@@ -122,8 +132,41 @@ impl EventLoop {
             }
             self.flush_pending();
             self.close_dead();
+            if self.last_cron.elapsed() >= CRON_INTERVAL {
+                self.cron();
+            }
         }
         Ok(())
+    }
+
+    /// Read the clock once; every command of this iteration sees the same time.
+    fn refresh_time(&mut self) {
+        let now = self.clock.now_ms();
+        for db in &mut self.dbs {
+            db.set_now(now);
+        }
+    }
+
+    /// Periodic tick (10 Hz): incremental rehash (1 ms total), then active expiry
+    /// (25 ms total).
+    fn cron(&mut self) {
+        self.last_cron = Instant::now();
+        self.refresh_time();
+        let start = Instant::now();
+        for db in &mut self.dbs {
+            let left = REHASH_BUDGET.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            db.rehash_for(left);
+        }
+        let deadline = Instant::now() + EXPIRE_BUDGET;
+        for db in &mut self.dbs {
+            if Instant::now() >= deadline {
+                break;
+            }
+            db.active_expire(deadline);
+        }
     }
 
     fn accept(&mut self) {
@@ -224,7 +267,6 @@ impl EventLoop {
                         after,
                         out: &mut c.out,
                         client: &mut c.state,
-                        now_ms: self.now_ms,
                         dirty: 0,
                         effects: Vec::new(),
                     };

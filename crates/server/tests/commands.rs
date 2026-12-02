@@ -1175,3 +1175,196 @@ fn set_sscan() {
         err("ERR syntax error")
     );
 }
+
+#[test]
+fn zset_add_flags_and_scores() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["zadd", "z", "1", "a", "2", "b", "3", "c"]), int(3));
+    assert_eq!(c.cmd(&["zadd", "z", "nx", "5", "a"]), int(0));
+    assert_eq!(
+        c.cmd(&["zadd", "z", "xx", "ch", "5", "a", "9", "zz"]),
+        int(1)
+    );
+    assert_eq!(
+        c.cmd(&["zadd", "z", "gt", "ch", "4", "a", "10", "b"]),
+        int(1)
+    );
+    assert_eq!(c.cmd(&["zadd", "z", "lt", "ch", "1", "a"]), int(1));
+    assert_eq!(c.cmd(&["zadd", "z", "incr", "1.5", "a"]), b("2.5"));
+    assert_eq!(c.cmd(&["zadd", "z", "nx", "incr", "1", "a"]), nil());
+    assert_eq!(c.cmd(&["zscore", "z", "b"]), b("10"));
+    assert_eq!(c.cmd(&["zadd", "z", "inf", "p", "-inf", "m"]), int(2));
+    assert_eq!(c.cmd(&["zscore", "z", "p"]), b("inf"));
+    assert_eq!(c.cmd(&["zscore", "z", "m"]), b("-inf"));
+    assert_eq!(
+        c.cmd(&["zadd", "z", "nan", "n"]),
+        err("ERR value is not a valid float")
+    );
+    assert_eq!(
+        c.cmd(&["zincrby", "z", "-inf", "p"]),
+        err("ERR resulting score is not a number (NaN)")
+    );
+    assert_eq!(
+        c.cmd(&["zadd", "z", "nx", "xx", "1", "q"]),
+        err("ERR XX and NX options at the same time are not compatible")
+    );
+    assert_eq!(
+        c.cmd(&["zadd", "z", "gt", "lt", "1", "q"]),
+        err("ERR GT, LT, and/or NX options at the same time are not compatible")
+    );
+    assert_eq!(
+        c.cmd(&["zadd", "z", "incr", "1", "q", "2", "r"]),
+        err("ERR INCR option supports a single increment-element pair")
+    );
+    assert_eq!(
+        c.cmd(&["zadd", "z", "1", "a", "2"]),
+        err("ERR syntax error")
+    );
+    assert_eq!(c.cmd(&["zadd", "zx", "xx", "1", "a"]), int(0));
+    assert_eq!(c.cmd(&["exists", "zx"]), int(0));
+    assert_eq!(c.cmd(&["zincrby", "z", "0.1", "t"]), b("0.1"));
+    assert_eq!(
+        c.cmd(&["zincrby", "z", "x", "t"]),
+        err("ERR value is not a valid float")
+    );
+    c.cmd(&["set", "s", "v"]);
+    assert_eq!(c.cmd(&["zadd", "s", "1", "a"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["zcard", "s"]), err(WRONGTYPE));
+    assert_eq!(c.cmd(&["type", "z"]), R::Simple("zset".into()));
+}
+
+#[test]
+fn zset_ranges_and_ranks() {
+    let mut c = Client::new();
+    c.cmd(&[
+        "zadd", "z", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e",
+    ]);
+    assert_eq!(c.cmd(&["zrank", "z", "c"]), int(2));
+    assert_eq!(c.cmd(&["zrevrank", "z", "c"]), int(2));
+    assert_eq!(
+        c.cmd(&["zrank", "z", "a", "withscore"]),
+        arr(vec![int(0), b("1")])
+    );
+    assert_eq!(c.cmd(&["zrank", "z", "zz"]), nil());
+    assert_eq!(c.cmd(&["zrank", "z", "zz", "withscore"]), R::Arr(None));
+    assert_eq!(
+        c.cmd(&["zrange", "z", "0", "-1"]),
+        strs(&["a", "b", "c", "d", "e"])
+    );
+    assert_eq!(
+        c.cmd(&["zrange", "z", "1", "2", "withscores"]),
+        strs(&["b", "2", "c", "3"])
+    );
+    assert_eq!(c.cmd(&["zrange", "z", "0", "1", "rev"]), strs(&["e", "d"]));
+    assert_eq!(c.cmd(&["zrevrange", "z", "-2", "-1"]), strs(&["b", "a"]));
+    assert_eq!(c.cmd(&["zrange", "z", "3", "1"]), arr(vec![]));
+    assert_eq!(
+        c.cmd(&["zrange", "z", "(1", "3", "byscore"]),
+        strs(&["b", "c"])
+    );
+    assert_eq!(
+        c.cmd(&["zrange", "z", "(3", "1", "byscore", "rev"]),
+        strs(&["b", "a"])
+    );
+    assert_eq!(
+        c.cmd(&["zrangebyscore", "z", "-inf", "+inf", "limit", "1", "2"]),
+        strs(&["b", "c"])
+    );
+    assert_eq!(
+        c.cmd(&["zrevrangebyscore", "z", "(5", "2", "withscores"]),
+        strs(&["d", "4", "c", "3", "b", "2"])
+    );
+    assert_eq!(
+        c.cmd(&["zrangebyscore", "z", "a", "2"]),
+        err("ERR min or max is not a float")
+    );
+    assert_eq!(
+        c.cmd(&["zrange", "z", "0", "1", "limit", "0", "1"]),
+        err(
+            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX"
+        )
+    );
+    assert_eq!(c.cmd(&["zcount", "z", "(1", "4"]), int(3));
+    assert_eq!(c.cmd(&["zcount", "z", "-inf", "+inf"]), int(5));
+    assert_eq!(c.cmd(&["zremrangebyscore", "z", "-inf", "(2"]), int(1));
+    assert_eq!(c.cmd(&["zremrangebyrank", "z", "-1", "-1"]), int(1));
+    assert_eq!(c.cmd(&["zrange", "z", "0", "-1"]), strs(&["b", "c", "d"]));
+    assert_eq!(c.cmd(&["zpopmin", "z"]), strs(&["b", "2"]));
+    assert_eq!(c.cmd(&["zpopmax", "z", "5"]), strs(&["d", "4", "c", "3"]));
+    assert_eq!(c.cmd(&["exists", "z"]), int(0));
+    assert_eq!(c.cmd(&["zpopmin", "z"]), arr(vec![]));
+    assert_eq!(
+        c.cmd(&["zpopmin", "z", "-1"]),
+        err("ERR value is out of range, must be positive")
+    );
+}
+
+#[test]
+fn zset_lex_and_setops() {
+    let mut c = Client::new();
+    c.cmd(&["zadd", "l", "0", "a", "0", "b", "0", "c", "0", "d"]);
+    assert_eq!(c.cmd(&["zrangebylex", "l", "[b", "(d"]), strs(&["b", "c"]));
+    assert_eq!(
+        c.cmd(&["zrevrangebylex", "l", "+", "[c"]),
+        strs(&["d", "c"])
+    );
+    assert_eq!(c.cmd(&["zlexcount", "l", "-", "+"]), int(4));
+    assert_eq!(c.cmd(&["zremrangebylex", "l", "[a", "[b"]), int(2));
+    assert_eq!(
+        c.cmd(&["zrangebylex", "l", "a", "b"]),
+        err("ERR min or max not valid string range item")
+    );
+    c.cmd(&["zadd", "a", "1", "x", "2", "y", "3", "z"]);
+    c.cmd(&["zadd", "b", "10", "y", "20", "z", "30", "w"]);
+    assert_eq!(c.cmd(&["zunionstore", "u", "2", "a", "b"]), int(4));
+    assert_eq!(
+        c.cmd(&["zrange", "u", "0", "-1", "withscores"]),
+        strs(&["x", "1", "y", "12", "z", "23", "w", "30"])
+    );
+    assert_eq!(
+        c.cmd(&[
+            "zinter",
+            "2",
+            "a",
+            "b",
+            "weights",
+            "2",
+            "1",
+            "aggregate",
+            "max",
+            "withscores"
+        ]),
+        strs(&["y", "10", "z", "20"])
+    );
+    assert_eq!(
+        c.cmd(&["zinterstore", "i", "2", "a", "b", "aggregate", "min"]),
+        int(2)
+    );
+    assert_eq!(c.cmd(&["zscore", "i", "z"]), b("3"));
+    assert_eq!(c.cmd(&["zdiff", "2", "a", "b"]), strs(&["x"]));
+    assert_eq!(c.cmd(&["zintercard", "2", "a", "b"]), int(2));
+    assert_eq!(c.cmd(&["zinterstore", "i", "2", "a", "nokey"]), int(0));
+    assert_eq!(c.cmd(&["exists", "i"]), int(0));
+    assert_eq!(
+        c.cmd(&["zunionstore", "u", "0", "a"]),
+        err("ERR at least 1 input key is needed for 'zunionstore' command")
+    );
+    assert_eq!(
+        c.cmd(&["zmpop", "2", "nokey", "a", "max", "count", "2"]),
+        arr(vec![
+            b("a"),
+            arr(vec![strs(&["z", "3"]), strs(&["y", "2"])])
+        ])
+    );
+    assert_eq!(c.cmd(&["zrangestore", "r", "b", "0", "1"]), int(2));
+    assert_eq!(c.cmd(&["zrange", "r", "0", "-1"]), strs(&["y", "z"]));
+    assert_eq!(
+        c.cmd(&["zmscore", "b", "y", "nope"]),
+        arr(vec![b("10"), nil()])
+    );
+    assert_eq!(
+        c.cmd(&["zscan", "b", "0"]),
+        arr(vec![b("0"), strs(&["y", "10", "z", "20", "w", "30"])])
+    );
+    assert!(matches!(c.cmd(&["zrandmember", "b", "-5"]), R::Arr(Some(v)) if v.len() == 5));
+}

@@ -145,3 +145,12 @@ pub fn client(ctx: &mut Ctx, argv: &[Bytes]) {
         unknown_sub(ctx, argv, "client");
     }
 }
+
+/// FUNCTION stub: only FLUSH (used by the test harness).
+pub fn function(ctx: &mut Ctx, argv: &[Bytes]) {
+    if argv[1].eq_ignore_ascii_case(b"FLUSH") {
+        ctx.out.simple("OK");
+    } else {
+        unknown_sub(ctx, argv, "function");
+    }
+}

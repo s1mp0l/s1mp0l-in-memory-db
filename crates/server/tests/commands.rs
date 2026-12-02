@@ -650,3 +650,44 @@ fn pipelined_mixed_commands() {
     }
     assert_eq!(c.cmd(&["dbsize"]), int(101));
 }
+
+#[test]
+fn copy_move_substr() {
+    let mut c = Client::new();
+    c.cmd(&["set", "a", "foobar"]);
+    assert_eq!(c.cmd(&["substr", "a", "0", "2"]), b("foo"));
+    assert_eq!(c.cmd(&["copy", "a", "b"]), int(1));
+    assert_eq!(c.cmd(&["copy", "a", "b"]), int(0));
+    assert_eq!(
+        c.cmd(&["copy", "a", "a"]),
+        err("ERR source and destination objects are the same")
+    );
+    assert_eq!(c.cmd(&["copy", "nokey", "z"]), int(0));
+    c.cmd(&["set", "b", "other"]);
+    assert_eq!(c.cmd(&["copy", "a", "b", "REPLACE"]), int(1));
+    assert_eq!(c.cmd(&["get", "b"]), b("foobar"));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "10"]), int(1));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "10"]), int(0));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["copy", "a", "a", "DB", "16"]),
+        err("ERR DB index is out of range")
+    );
+    assert_eq!(c.cmd(&["move", "a", "10"]), int(0)); // exists in target
+    assert_eq!(c.cmd(&["move", "b", "10"]), int(1));
+    assert_eq!(c.cmd(&["exists", "b"]), int(0));
+    assert_eq!(c.cmd(&["move", "b", "10"]), int(0));
+    assert_eq!(
+        c.cmd(&["move", "a", "0"]),
+        err("ERR source and destination objects are the same")
+    );
+    assert_eq!(c.cmd(&["move", "a", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["move", "a", "99"]),
+        err("ERR DB index is out of range")
+    );
+    c.cmd(&["select", "10"]);
+    assert_eq!(c.cmd(&["get", "b"]), b("foobar"));
+    assert_eq!(c.cmd(&["dbsize"]), int(2));
+    assert_eq!(c.cmd(&["function", "flush"]), ok());
+}

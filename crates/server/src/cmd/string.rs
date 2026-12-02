@@ -322,6 +322,12 @@ fn format_float(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
+    if v.abs() < 1.0 {
+        // Fixed 16 decimals, like Redis' fixed-point output (and no "-0").
+        let s = format!("{v:.16}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        return if s == "-0" { "0".into() } else { s.into() };
+    }
     let rounded: f64 = format!("{v:.14e}").parse().unwrap_or(v);
     format!("{rounded}")
 }
@@ -361,5 +367,7 @@ mod tests {
         assert_eq!(format_float(5200.0), "5200");
         assert_eq!(format_float(1e20), "100000000000000000000");
         assert_eq!(format_float(1.5e-7), "0.00000015");
+        assert_eq!(format_float(1.0 / 41.0 - 0.024390243902439), "0");
+        assert_eq!(format_float(-1e-20), "0");
     }
 }

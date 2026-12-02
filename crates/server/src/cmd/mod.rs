@@ -49,6 +49,9 @@ pub enum Effect {
 pub struct Ctx<'a> {
     /// The database selected by the client.
     pub db: &'a mut Db,
+    /// Databases before and after the selected one (for COPY / MOVE).
+    pub before: &'a mut [Db],
+    pub after: &'a mut [Db],
     pub out: &'a mut BytesMut,
     pub client: &'a mut ClientState,
     #[allow(dead_code)] // used by TTL (stage 4)
@@ -56,6 +59,20 @@ pub struct Ctx<'a> {
     #[allow(dead_code)] // used by persistence / replication (later stages)
     pub dirty: u64,
     pub effects: Vec<Effect>,
+}
+
+impl Ctx<'_> {
+    /// A database other than the selected one.
+    pub fn other_db(&mut self, idx: usize) -> Option<&mut Db> {
+        let cur = self.client.db;
+        if idx < cur {
+            self.before.get_mut(idx)
+        } else if idx > cur {
+            self.after.get_mut(idx - cur - 1)
+        } else {
+            None
+        }
+    }
 }
 
 pub type Handler = fn(&mut Ctx, &[Bytes]);
@@ -114,6 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("append", 3, WM, ONE, string::append),
     spec("strlen", 2, R, ONE, string::strlen),
     spec("getrange", 4, R, ONE, string::getrange),
+    spec("substr", 4, R, ONE, string::getrange),
     spec("setrange", 4, WM, ONE, string::setrange),
     spec("incr", 2, WM, ONE, string::incr),
     spec("decr", 2, WM, ONE, string::decr),
@@ -125,6 +143,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("unlink", -2, W, ALL, keys::del),
     spec("exists", -2, R, ALL, keys::exists),
     spec("type", 2, R, ONE, keys::type_),
+    spec("copy", -3, WM, (1, 2, 1), keys::copy),
+    spec("move", 3, W, ONE, keys::move_),
     spec("rename", 3, W, (1, 2, 1), keys::rename),
     spec("renamenx", 3, W, (1, 2, 1), keys::renamenx),
     spec("randomkey", 1, R, NOKEY, keys::randomkey),
@@ -141,6 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("info", -1, R, NOKEY, server::info),
     spec("client", -2, A, NOKEY, server::client),
     spec("quit", -1, CmdFlags::empty(), NOKEY, server::quit),
+    spec("function", -2, A, NOKEY, server::function),
 ];
 
 pub struct CommandTable {
@@ -241,6 +262,8 @@ pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
     let mut out = BytesMut::new();
     let mut ctx = Ctx {
         db,
+        before: &mut [],
+        after: &mut [],
         out: &mut out,
         client,
         now_ms: 0,

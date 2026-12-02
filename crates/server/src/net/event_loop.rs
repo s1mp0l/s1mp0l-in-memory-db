@@ -216,8 +216,12 @@ impl EventLoop {
             match c.parser.parse(&mut c.inbuf) {
                 Ok(Some(argv)) => {
                     n_cmds += 1;
+                    let (before, rest) = self.dbs.split_at_mut(c.state.db);
+                    let (db, after) = rest.split_first_mut().expect("db index in range");
                     let mut ctx = Ctx {
-                        db: &mut self.dbs[c.state.db],
+                        db,
+                        before,
+                        after,
                         out: &mut c.out,
                         client: &mut c.state,
                         now_ms: self.now_ms,

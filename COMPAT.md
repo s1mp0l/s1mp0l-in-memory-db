@@ -39,3 +39,13 @@ Ignored by tags: tests needing `DEBUG`.
 | `CONFIG SET` | Accepted and ignored; `CONFIG GET` knows a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
 | `INFO` | Minimal `# Server` and `# Keyspace` (current db only) sections. |
+
+## Stage 3: Dict, SCAN
+
+`Db` is now backed by `ds::Dict` (incremental rehash, ticked from the event loop every 100 ms with a
+1 ms budget). `SCAN cursor [MATCH] [COUNT] [TYPE]`, `KEYS` (built on the scan cursor) and `RANDOMKEY`
+(`Dict::random_entry`) use it. The three suites above still pass unchanged. `unit/scan` was run too:
+`SCAN basic`, `SCAN COUNT`, `SCAN MATCH` and `SCAN TYPE` pass; the run then aborts at the first test
+that uses `SADD` (sets/hashes/zsets arrive in stage 5), so the rest of that file is unverified.
+Deviations: `SCAN` returns only up to `COUNT` matching elements per call but may overshoot by the
+size of the last visited buckets; there is no `NOVALUES`/`SSCAN`/`HSCAN`/`ZSCAN`.

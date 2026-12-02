@@ -88,3 +88,15 @@ tests are ignored by tag. Deviations: `SSCAN` returns the whole set at cursor 0 
 then ignored); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
 (IntSets come out sorted); there is no `OBJECT ENCODING` (encoding assertions run with `--ignore-encoding`);
 the Hash form has no listpack stage.
+
+## Stage 5: sorted sets
+
+`unit/type/zset` passes (`--ignore-encoding`, same tags as above) apart from skips: `BZPOPMIN/BZPOPMAX/BZMPOP`
+and their blocking tests (blocking commands arrive in stage 8; `/BZ(M)?POP` and `/BZ(POP|MPOP)(MIN|MAX)?` in
+`tcl-skips.txt`), `RESP3` variants, `ZMPOP propagate` (replication) and `ZSCORE after a DEBUG RELOAD` (`needs:debug`).
+Implemented: ZADD (NX XX GT LT CH INCR), ZINCRBY, ZREM, ZCARD, ZSCORE, ZMSCORE, ZRANK/ZREVRANK (WITHSCORE), ZCOUNT,
+ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
+ZREVRANGEBYLEX, ZRANGESTORE, ZLEXCOUNT, ZREMRANGEBY{RANK,SCORE,LEX}, ZPOPMIN/ZPOPMAX, ZMPOP, ZUNION/ZINTER/ZDIFF(+STORE),
+ZINTERCARD, ZRANDMEMBER, ZSCAN (always the whole set, cursor 0). Deviations: lex ranges are an O(n) scan, not a
+skiplist descent; scores print as the shortest round-trip decimal (like Redis 7.2 `fpconv`), exponent form outside
+1e-6..1e21 (not checked against Redis for extreme values).

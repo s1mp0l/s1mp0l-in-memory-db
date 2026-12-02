@@ -2,10 +2,19 @@
 /GETBIT
 /LCS
 /propagate
-/non-string key
-/wrong type
-/wrong key type
-/holding a list
-/COPY basic usage for (list|.*set|.*hash|stream)
 /MOVE (basic usage|against key existing)
-/EXPIRE - write on expire should work
+/Hash ziplist of various encodings
+/Hash ziplist of various encodings - sanitize dump
+/(BLPOP|BRPOP|BLMOVE|BRPOPLPUSH|BLMPOP|[Bb]locking|BLOCKED|[Bb]locked)
+/Linked LMOVEs
+/NON-BLOCK or BLOCK
+/client unblock
+/MULTI \+ LPUSH \+ EXPIRE
+/commandstats
+/List of various encodings
+/Unblock fairness
+/RESP3
+/COPY basic usage for (zset|stream)
+/BZ(M)?POP
+/BZ(POP|MPOP)(MIN|MAX)?
+/SMOVE only notify dstset

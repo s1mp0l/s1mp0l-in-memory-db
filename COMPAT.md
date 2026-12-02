@@ -4,7 +4,7 @@
 
 Run against the real Redis 7.2.4 Tcl harness (release build, port 6380):
 
-`unit/type/string`, `unit/type/incr`, `unit/keyspace` and `unit/expire` pass, apart from the tests skipped
+`unit/type/string`, `unit/type/incr`, `unit/keyspace`, `unit/expire`, `unit/type/list`, `unit/type/hash` pass, apart from the tests skipped
 below (via `--skipfile`; each is skipped because it needs a feature that does not exist
 yet, not because of a failing assertion). `crates/server/tests/commands.rs` and the unit tests
 in `crates/server/src` cover the same commands without needing the harness.
@@ -13,7 +13,7 @@ in `crates/server/src` cover the same commands without needing the harness.
 ./runtest --host 127.0.0.1 --port 6380 \
   --single unit/type/string --single unit/type/incr --single unit/keyspace --single unit/expire \
   --skipfile /path/to/crates/server/tests/tcl-skips.txt --ignore-encoding --ignore-digest \
-  --tags "-needs:debug -needs:repl -needs:save"
+  --tags "-needs:debug -needs:repl -needs:save -resp3"
 ```
 
 Skipped test groups (`tcl-skips.txt` regexes, prefixed with `/`): `SETBIT`/`GETBIT`/`LCS` (not implemented);
@@ -30,8 +30,7 @@ Ignored by tags: tests needing `DEBUG`.
 | --- | --- |
 | `INCRBYFLOAT` precision | Redis uses 80-bit `long double`; rudis uses `f64` rounded to 15 significant digits, so results with more than 15 digits differ. |
 | `LCS`, `SETBIT`/`GETBIT`/`BITCOUNT`, `OBJECT`, `DEBUG` | Not implemented. |
-| `WRONGTYPE` against real non-string types | Only strings exist until stage 5; the paths are covered by unit tests with a test-only value variant. |
-| `HELLO` | Not implemented; replies `ERR unknown command` (clients fall back to RESP2). |
+| `HELLO` | `HELLO`/`HELLO 2` work; `HELLO 3` replies `NOPROTO` (RESP3 not implemented). |
 | `CONFIG SET` | Accepted and ignored; `CONFIG GET` knows a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
 | `INFO` | Minimal `# Server` and `# Keyspace` (current db only) sections. |
@@ -59,3 +58,45 @@ while >10% expired, 25 ms budget, clock checked every 16 rounds). Implemented: `
 `DEBUG` (`set-active-expire`, `loadaof`), `needs:repl` and the external-server-unsupported ones; the
 rest only use features from later stages (list command in one test). Time is injected through the
 `Clock` trait (`EventLoop::with_clock`; `ManualClock` in unit tests); there is no `DEBUG` command.
+
+## Stage 5: lists and hashes
+
+`Value` is now `Str | List(VecDeque<Bytes>) | Hash(HashMap<Bytes, Bytes>) | Set | ZSet` (Set/ZSet carry
+placeholder payloads for later steps). Run: `unit/type/list`, `list-2`, `list-3`, `unit/type/hash`
+pass, and string/incr/keyspace/expire still pass (the previously skipped WRONGTYPE/COPY-list tests
+now run). Added beyond the plan: `LMPOP`, `LPOS`, `HRANDFIELD`, `HSCAN`, `MEMORY USAGE` (estimate), `HELLO 2`.
+
+Skipped via `tcl-skips.txt`: everything blocking (`BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`, "Linked LMOVEs",
+"Unblock fairness", "client unblock", commandstats; stage 8); `RESP3`-only tests (run with `--tags -resp3`);
+`DUMP`/`RESTORE` ("... of various encodings"); `COPY` for set/zset/stream and `MGET against non-string
+key` (need set/zset/stream commands). `DEBUG`-tagged encoding tests are ignored by tag.
+
+Deviations: `HSCAN` returns the whole hash with cursor 0 in one call (COUNT is validated, then ignored; MATCH and
+NOVALUES work); `HGETALL` order is the `HashMap` order; `LREM`/`LINSERT`/`LSET` are O(n) on `VecDeque`;
+`unit/scan` still aborts at its first `SADD` (needs sets). `LMPOP` has no static key range in the command table
+(movable keys).
+
+### Stage 5: sets
+
+`Value::Set` is `SetRepr::{Int(IntSet), Hash(HashSet<Bytes>)}`: an IntSet while every member is a canonical
+i64 and there are at most 512, converted one way to a HashSet otherwise. Implemented: `SADD`, `SREM`,
+`SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP [count]`, `SRANDMEMBER [±count]`, `SMOVE`, `SINTER`,
+`SINTERCARD`, `SUNION`, `SDIFF`, the three `*STORE` variants and `SSCAN`. `unit/type/set` passes, and
+`unit/scan` now runs to the end (previously blocked on `SADD`); string/incr/keyspace/expire/list/hash still pass.
+Skipped: `SMOVE only notify dstset ...` (needs `WATCH`/`MULTI`, stage 7); the `DEBUG RELOAD`/long-chain
+tests are ignored by tag. Deviations: `SSCAN` returns the whole set at cursor 0 in one call (COUNT validated,
+then ignored); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
+(IntSets come out sorted); there is no `OBJECT ENCODING` (encoding assertions run with `--ignore-encoding`);
+the Hash form has no listpack stage.
+
+## Stage 5: sorted sets
+
+`unit/type/zset` passes (`--ignore-encoding`, same tags as above) apart from skips: `BZPOPMIN/BZPOPMAX/BZMPOP`
+and their blocking tests (blocking commands arrive in stage 8; `/BZ(M)?POP` and `/BZ(POP|MPOP)(MIN|MAX)?` in
+`tcl-skips.txt`), `RESP3` variants, `ZMPOP propagate` (replication) and `ZSCORE after a DEBUG RELOAD` (`needs:debug`).
+Implemented: ZADD (NX XX GT LT CH INCR), ZINCRBY, ZREM, ZCARD, ZSCORE, ZMSCORE, ZRANK/ZREVRANK (WITHSCORE), ZCOUNT,
+ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
+ZREVRANGEBYLEX, ZRANGESTORE, ZLEXCOUNT, ZREMRANGEBY{RANK,SCORE,LEX}, ZPOPMIN/ZPOPMAX, ZMPOP, ZUNION/ZINTER/ZDIFF(+STORE),
+ZINTERCARD, ZRANDMEMBER, ZSCAN (always the whole set, cursor 0). Deviations: lex ranges are an O(n) scan, not a
+skiplist descent; scores print as the shortest round-trip decimal (like Redis 7.2 `fpconv`), exponent form outside
+1e-6..1e21 (not checked against Redis for extreme values).

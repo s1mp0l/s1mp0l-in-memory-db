@@ -394,7 +394,7 @@ pub fn decrby(ctx: &mut Ctx, argv: &[Bytes]) {
 }
 
 /// Parse a float like Redis (`strtold`, no surrounding spaces, NaN rejected).
-fn parse_float(b: &[u8]) -> Option<f64> {
+pub(super) fn parse_float(b: &[u8]) -> Option<f64> {
     let s = std::str::from_utf8(b).ok()?;
     if s.is_empty() || s.starts_with(|c: char| c.is_whitespace()) {
         return None;
@@ -406,7 +406,7 @@ fn parse_float(b: &[u8]) -> Option<f64> {
 /// Format like Redis' "human friendly" long double output: no exponent, no
 /// trailing zeros. Redis computes in 80-bit long double; we use f64 and round
 /// to 15 significant digits so that e.g. 0.1 + 0.2 prints as 0.3.
-fn format_float(v: f64) -> String {
+pub(super) fn format_float(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }

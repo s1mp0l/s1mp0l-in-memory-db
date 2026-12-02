@@ -169,6 +169,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     // server
     spec("ping", -1, R, NOKEY, server::ping),
     spec("echo", 2, R, NOKEY, server::echo),
+    spec("time", 1, R, NOKEY, server::time),
     spec("command", -1, R, NOKEY, server::command),
     spec("config", -2, A, NOKEY, server::config),
     spec("info", -1, R, NOKEY, server::info),

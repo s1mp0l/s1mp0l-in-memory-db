@@ -34,3 +34,33 @@ As expected, the standard table is faster on insert throughput (~4.5x here: Swis
 allocation for all entries, vs. one `Box` per node plus re-touching every node when migrating).
 Gets are on par (both are dominated by cache misses on a 1M-entry table). `Dict` loses on average
 throughput and wins on worst-case latency, which is the trade-off this stage was after.
+
+## Stage 4: TTL, active expiry
+
+Release build, redis-benchmark/redis-cli from Redis 7.2.4, shared VM, one run each. Active expiry:
+every 100 ms tick samples 20 keys from the `expires` dict, deletes the expired ones and repeats
+while more than 10% were expired; budget 25 ms per tick, clock read every 16 rounds.
+
+### 1M keys with a TTL disappear without being read
+
+- 1M x `SET k v EX 1` pipelined through `redis-cli --pipe` (load took 3.2 s, so ~200k keys had
+  already been removed during the load by the cron): after the load `DBSIZE` was 796,774 and
+  reached 0 **5.5 s** later. No key was accessed.
+- Same-instant variant (used for the latency test): 1M keys `SET ... PXAT <now+20s>` all expire at
+  the same moment. `DBSIZE` 1,100,000 -> 100,000 (the 100k persistent keys) in ~6.2 s after the
+  expiry instant (1.06M at +0.2 s, 0.83M at +1.4 s, 0.50M at +3.8 s, 0.10M at +6.2 s).
+  That is ~12-13k deleted keys per tick in 25 ms (~2 us per key: random pick from a 1M-entry
+  table plus two hash lookups and removal, mostly cache misses). The 25 ms budget is the
+  limiting factor, by design (25% of the thread).
+
+### `redis-benchmark -t get -c 50 -n 1000000 -r 100000` during the cleanup
+
+| run | avg | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- |
+| baseline, 100k keys, no TTL keys | 0.979 ms | 0.423 | 0.863 | 42.3 | 51.4 |
+| during the 1M-key expiry (25 ms/tick) | 1.097 ms | 0.431 | 0.887 | 42.1 | 89.0 |
+
+No p99 collapse: p50/p95/p99 are unchanged, only the average rises 12% and the max grows once
+(89 ms, a single outlier). The 42 ms p99 is present in the baseline too (50 connections on a
+single thread with the benchmark and server on the same VM, not caused by expiry); it is not
+analysed further here.

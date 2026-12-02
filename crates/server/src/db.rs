@@ -2,41 +2,107 @@
 
 use bytes::Bytes;
 use ds::Dict;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const NUM_DBS: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Placeholder payload for sets; the Set step replaces it with the `IntSet`/`HashSet` enum.
+/// TODO(set): swap the alias for the real `SetRepr` and update the `collection!` line for it.
+pub type SetRepr = HashSet<Bytes>;
+/// Placeholder payload for sorted sets; the ZSet step replaces it with the real type.
+/// TODO(zset): swap the alias for the real `ZSet` and update the `collection!` line for it.
+pub type ZSetRepr = HashMap<Bytes, f64>;
+
+/// A stored value. To add or change a type: edit the variant here, `type_name`,
+/// `is_empty_collection`, and the `collection!`/`impl Collection` line (generic typed access
+/// and empty-key cleanup are driven by it).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Str(Vec<u8>),
-    /// Unit-test-only value of a non-string type, to exercise WRONGTYPE paths
-    /// before stage 5 adds real types.
-    #[cfg(test)]
-    Other,
+    List(VecDeque<Bytes>),
+    Hash(HashMap<Bytes, Bytes>),
+    Set(SetRepr),
+    ZSet(ZSetRepr),
 }
+
+/// Returned when a key holds a value of another type; commands reply `ERR_WRONGTYPE`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WrongType;
+
+/// A collection payload that lives inside a `Value` variant. Gives the generic helpers
+/// (`Db::get_typed`, `get_or_create`, `drop_if_empty`) their per-type hooks.
+pub trait Collection: Sized {
+    fn from_value(v: &Value) -> Option<&Self>;
+    fn from_value_mut(v: &mut Value) -> Option<&mut Self>;
+    fn into_value(self) -> Value;
+    fn empty() -> Self;
+}
+
+macro_rules! collection {
+    ($ty:ty, $variant:ident, $new:expr) => {
+        impl Collection for $ty {
+            fn from_value(v: &Value) -> Option<&Self> {
+                match v {
+                    Value::$variant(c) => Some(c),
+                    _ => None,
+                }
+            }
+            fn from_value_mut(v: &mut Value) -> Option<&mut Self> {
+                match v {
+                    Value::$variant(c) => Some(c),
+                    _ => None,
+                }
+            }
+            fn into_value(self) -> Value {
+                Value::$variant(self)
+            }
+            fn empty() -> Self {
+                $new
+            }
+        }
+    };
+}
+
+collection!(VecDeque<Bytes>, List, VecDeque::new());
+collection!(HashMap<Bytes, Bytes>, Hash, HashMap::new());
+// TODO(set)/(zset): these two follow the aliases above.
+collection!(HashSet<Bytes>, Set, HashSet::new());
+collection!(HashMap<Bytes, f64>, ZSet, HashMap::new());
 
 impl Value {
     pub fn as_str(&self) -> Option<&Vec<u8>> {
         match self {
             Value::Str(s) => Some(s),
-            #[cfg(test)]
-            Value::Other => None,
+            _ => None,
         }
     }
 
     pub fn as_str_mut(&mut self) -> Option<&mut Vec<u8>> {
         match self {
             Value::Str(s) => Some(s),
-            #[cfg(test)]
-            Value::Other => None,
+            _ => None,
         }
     }
 
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Str(_) => "string",
-            #[cfg(test)]
-            Value::Other => "list",
+            Value::List(_) => "list",
+            Value::Hash(_) => "hash",
+            Value::Set(_) => "set",
+            Value::ZSet(_) => "zset",
+        }
+    }
+
+    /// True for a collection with no elements (such a key must not exist).
+    pub fn is_empty_collection(&self) -> bool {
+        match self {
+            Value::Str(_) => false,
+            Value::List(c) => c.is_empty(),
+            Value::Hash(c) => c.is_empty(),
+            Value::Set(c) => c.is_empty(),
+            Value::ZSet(c) => c.is_empty(),
         }
     }
 }
@@ -105,6 +171,48 @@ impl Db {
 
     pub fn lookup_write(&mut self, key: &[u8]) -> Option<&mut Value> {
         self.live(key).map(|e| &mut e.value)
+    }
+
+    /// Read access to a collection of type `T`: `Ok(None)` if the key is absent.
+    pub fn get_typed<T: Collection>(&mut self, key: &[u8]) -> Result<Option<&T>, WrongType> {
+        match self.lookup_read(key) {
+            None => Ok(None),
+            Some(v) => T::from_value(v).map(Some).ok_or(WrongType),
+        }
+    }
+
+    /// Write access to a collection of type `T`: `Ok(None)` if the key is absent.
+    pub fn get_typed_mut<T: Collection>(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<&mut T>, WrongType> {
+        match self.lookup_write(key) {
+            None => Ok(None),
+            Some(v) => T::from_value_mut(v).map(Some).ok_or(WrongType),
+        }
+    }
+
+    /// Write access to the collection, creating an empty one when the key is absent.
+    /// The caller must either add an element or call `drop_if_empty`.
+    pub fn get_or_create<T: Collection>(&mut self, key: &[u8]) -> Result<&mut T, WrongType> {
+        if self.live(key).is_none() {
+            self.set(key, T::empty().into_value());
+        }
+        let v = self.lookup_write(key).expect("just checked or created");
+        T::from_value_mut(v).ok_or(WrongType)
+    }
+
+    /// Delete the key if it holds an empty collection (call after every removing command).
+    /// Returns true if the key was deleted.
+    pub fn drop_if_empty(&mut self, key: &[u8]) -> bool {
+        let empty = self
+            .dict
+            .peek(key)
+            .is_some_and(|e| e.value.is_empty_collection());
+        if empty {
+            self.remove(key);
+        }
+        empty
     }
 
     /// Clone of the value and its expiry (for COPY).

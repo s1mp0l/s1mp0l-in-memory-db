@@ -163,3 +163,65 @@ pub fn time(ctx: &mut Ctx, _argv: &[Bytes]) {
     ctx.out.bulk(d.as_secs().to_string().as_bytes());
     ctx.out.bulk(d.subsec_micros().to_string().as_bytes());
 }
+
+/// Rough byte estimate of a value (payload bytes plus a fixed per-element overhead).
+fn approx_size(v: &crate::db::Value) -> usize {
+    use crate::db::Value;
+    const OVERHEAD: usize = 16;
+    let b = |x: &Bytes| x.len() + OVERHEAD;
+    OVERHEAD
+        + match v {
+            Value::Str(s) => s.len(),
+            Value::List(l) => l.iter().map(b).sum(),
+            Value::Hash(h) => h.iter().map(|(k, v)| b(k) + b(v)).sum(),
+            Value::Set(s) => s.iter().map(b).sum(),
+            Value::ZSet(z) => z.keys().map(|k| b(k) + 8).sum(),
+        }
+}
+
+/// MEMORY USAGE key [SAMPLES n]: an estimate, not real allocator accounting.
+pub fn memory(ctx: &mut Ctx, argv: &[Bytes]) {
+    if argv[1].eq_ignore_ascii_case(b"USAGE") && argv.len() >= 3 {
+        match ctx.db.lookup_read(&argv[2]) {
+            Some(v) => ctx.out.int(approx_size(v) as i64),
+            None => ctx.out.null(),
+        }
+    } else {
+        unknown_sub(ctx, argv, "memory");
+    }
+}
+
+/// HELLO [protover]: only RESP2 is supported; `HELLO 3` is refused with NOPROTO.
+pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
+    if let Some(v) = argv.get(1) {
+        match super::parse_i64(v) {
+            Some(2) => {}
+            Some(3) => {
+                return ctx
+                    .out
+                    .error("NOPROTO sorry, this protocol version is not supported");
+            }
+            Some(_) => return ctx.out.error("NOPROTO unsupported protocol version"),
+            None => {
+                return ctx
+                    .out
+                    .error("ERR Protocol version is not an integer or out of range");
+            }
+        }
+    }
+    ctx.out.array_len(14);
+    for (k, v) in [("server", "rudis"), ("version", "7.2.4")] {
+        ctx.out.bulk(k.as_bytes());
+        ctx.out.bulk(v.as_bytes());
+    }
+    ctx.out.bulk(b"proto");
+    ctx.out.int(2);
+    ctx.out.bulk(b"id");
+    ctx.out.int(0);
+    ctx.out.bulk(b"mode");
+    ctx.out.bulk(b"standalone");
+    ctx.out.bulk(b"role");
+    ctx.out.bulk(b"master");
+    ctx.out.bulk(b"modules");
+    ctx.out.array_len(0);
+}

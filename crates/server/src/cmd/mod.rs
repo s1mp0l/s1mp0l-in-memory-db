@@ -1,7 +1,9 @@
 //! Command table, dispatch and the per-command context.
 
 mod expire;
+mod hash;
 mod keys;
+mod list;
 mod server;
 mod string;
 
@@ -150,6 +152,42 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("setex", 4, WM, ONE, string::setex),
     spec("psetex", 4, WM, ONE, string::psetex),
     spec("getex", -2, W, ONE, string::getex),
+    // lists
+    spec("lpush", -3, WM, ONE, list::lpush),
+    spec("rpush", -3, WM, ONE, list::rpush),
+    spec("lpushx", -3, WM, ONE, list::lpushx),
+    spec("rpushx", -3, WM, ONE, list::rpushx),
+    spec("lpop", -2, W, ONE, list::lpop),
+    spec("rpop", -2, W, ONE, list::rpop),
+    spec("llen", 2, R, ONE, list::llen),
+    spec("lrange", 4, R, ONE, list::lrange),
+    spec("lindex", 3, R, ONE, list::lindex),
+    spec("lset", 4, WM, ONE, list::lset),
+    spec("lrem", 4, W, ONE, list::lrem),
+    spec("ltrim", 4, W, ONE, list::ltrim),
+    spec("linsert", 5, WM, ONE, list::linsert),
+    spec("lmove", 5, WM, (1, 2, 1), list::lmove),
+    spec("rpoplpush", 3, WM, (1, 2, 1), list::rpoplpush),
+    spec("lpos", -3, R, ONE, list::lpos),
+    // movable keys (numkeys form): no static key range
+    spec("lmpop", -4, W, NOKEY, list::lmpop),
+    // hashes
+    spec("hset", -4, WM, ONE, hash::hset),
+    spec("hmset", -4, WM, ONE, hash::hmset),
+    spec("hsetnx", 4, WM, ONE, hash::hsetnx),
+    spec("hget", 3, R, ONE, hash::hget),
+    spec("hmget", -3, R, ONE, hash::hmget),
+    spec("hdel", -3, W, ONE, hash::hdel),
+    spec("hgetall", 2, R, ONE, hash::hgetall),
+    spec("hexists", 3, R, ONE, hash::hexists),
+    spec("hlen", 2, R, ONE, hash::hlen),
+    spec("hkeys", 2, R, ONE, hash::hkeys),
+    spec("hvals", 2, R, ONE, hash::hvals),
+    spec("hstrlen", 3, R, ONE, hash::hstrlen),
+    spec("hincrby", 4, WM, ONE, hash::hincrby),
+    spec("hincrbyfloat", 4, WM, ONE, hash::hincrbyfloat),
+    spec("hrandfield", -2, R, ONE, hash::hrandfield),
+    spec("hscan", -3, R, ONE, hash::hscan),
     // keys
     spec("del", -2, W, ALL, keys::del),
     spec("unlink", -2, W, ALL, keys::del),
@@ -176,6 +214,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("client", -2, A, NOKEY, server::client),
     spec("quit", -1, CmdFlags::empty(), NOKEY, server::quit),
     spec("function", -2, A, NOKEY, server::function),
+    spec("hello", -1, CmdFlags::empty(), NOKEY, server::hello),
+    spec("memory", -2, R, NOKEY, server::memory),
 ];
 
 pub struct CommandTable {
@@ -265,6 +305,38 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
+/// Normalise an inclusive `start..=end` range with negative indices counting from the end
+/// (LRANGE/LTRIM semantics). Returns a half-open range, `None` if it is empty.
+pub fn normalize_range(start: i64, end: i64, len: usize) -> Option<std::ops::Range<usize>> {
+    let len = len as i64;
+    let s = if start < 0 {
+        start.saturating_add(len)
+    } else {
+        start
+    }
+    .max(0);
+    let e = if end < 0 {
+        end.saturating_add(len)
+    } else {
+        end
+    }
+    .min(len - 1);
+    if s > e || s >= len {
+        return None;
+    }
+    Some(s as usize..e as usize + 1)
+}
+
+/// Normalise a single index (negative = from the end); `None` if out of bounds.
+pub fn normalize_index(idx: i64, len: usize) -> Option<usize> {
+    let i = if idx < 0 {
+        idx.checked_add(len as i64)?
+    } else {
+        idx
+    };
+    (0..len as i64).contains(&i).then_some(i as usize)
+}
+
 /// Run a handler against a fresh context (unit-test helper): returns the raw reply.
 #[cfg(test)]
 pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
@@ -326,7 +398,7 @@ mod tests {
     #[test]
     fn wrongtype_paths() {
         let (mut db, mut c) = (Db::new(), ClientState::default());
-        db.set(b"l", Value::Other);
+        db.set(b"l", Value::List(Default::default()));
         let wt = format!("-{ERR_WRONGTYPE}\r\n");
         for args in [
             &["get", "l"][..],
@@ -348,5 +420,25 @@ mod tests {
         assert_eq!(run(&mut db, &mut c, &["mget", "l"]), "*1\r\n$-1\r\n");
         assert_eq!(run(&mut db, &mut c, &["set", "l", "x"]), "+OK\r\n");
         assert_eq!(run(&mut db, &mut c, &["type", "l"]), "+string\r\n");
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn range_and_index_normalisation() {
+        assert_eq!(normalize_range(0, -1, 5), Some(0..5));
+        assert_eq!(normalize_range(-3, -2, 5), Some(2..4));
+        assert_eq!(normalize_range(-100, 100, 5), Some(0..5));
+        assert_eq!(normalize_range(3, 1, 5), None);
+        assert_eq!(normalize_range(5, 9, 5), None);
+        assert_eq!(normalize_range(0, -1, 0), None);
+        assert_eq!(normalize_range(i64::MIN, i64::MAX, 3), Some(0..3));
+        assert_eq!(normalize_index(-1, 3), Some(2));
+        assert_eq!(normalize_index(3, 3), None);
+        assert_eq!(normalize_index(-4, 3), None);
+        assert_eq!(normalize_index(i64::MIN, 3), None);
     }
 }

@@ -193,7 +193,7 @@ pub fn hincrbyfloat(ctx: &mut Ctx, argv: &[Bytes]) {
 }
 
 /// Small xorshift generator seeded from the clock; good enough for random sampling.
-fn rand_u64() -> u64 {
+pub(super) fn rand_u64() -> u64 {
     use std::cell::Cell;
     thread_local! { static S: Cell<u64> = const { Cell::new(0) }; }
     S.with(|s| {

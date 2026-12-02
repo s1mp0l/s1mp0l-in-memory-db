@@ -1,15 +1,19 @@
 //! Keyspace: `Db` is the single access point for all commands.
 
 use bytes::Bytes;
-use ds::Dict;
+use ds::{Dict, IntSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const NUM_DBS: usize = 16;
 
-/// Placeholder payload for sets; the Set step replaces it with the `IntSet`/`HashSet` enum.
-/// TODO(set): swap the alias for the real `SetRepr` and update the `collection!` line for it.
-pub type SetRepr = HashSet<Bytes>;
+/// Set payload: an `IntSet` while every member is a canonical i64 and there are at most 512 of
+/// them; otherwise a `HashSet`. Converted one way only (never back). Operations: `cmd/set.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetRepr {
+    Int(IntSet),
+    Hash(HashSet<Bytes>),
+}
 /// Placeholder payload for sorted sets; the ZSet step replaces it with the real type.
 /// TODO(zset): swap the alias for the real `ZSet` and update the `collection!` line for it.
 pub type ZSetRepr = HashMap<Bytes, f64>;
@@ -66,8 +70,8 @@ macro_rules! collection {
 
 collection!(VecDeque<Bytes>, List, VecDeque::new());
 collection!(HashMap<Bytes, Bytes>, Hash, HashMap::new());
-// TODO(set)/(zset): these two follow the aliases above.
-collection!(HashSet<Bytes>, Set, HashSet::new());
+collection!(SetRepr, Set, SetRepr::Int(IntSet::new()));
+// TODO(zset): follows the alias above.
 collection!(HashMap<Bytes, f64>, ZSet, HashMap::new());
 
 impl Value {
@@ -101,7 +105,7 @@ impl Value {
             Value::Str(_) => false,
             Value::List(c) => c.is_empty(),
             Value::Hash(c) => c.is_empty(),
-            Value::Set(c) => c.is_empty(),
+            Value::Set(c) => c.len() == 0,
             Value::ZSet(c) => c.is_empty(),
         }
     }

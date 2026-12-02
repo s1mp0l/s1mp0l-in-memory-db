@@ -4,6 +4,7 @@ mod expire;
 mod hash;
 mod keys;
 mod list;
+mod set;
 mod server;
 mod string;
 
@@ -188,6 +189,24 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("hincrbyfloat", 4, WM, ONE, hash::hincrbyfloat),
     spec("hrandfield", -2, R, ONE, hash::hrandfield),
     spec("hscan", -3, R, ONE, hash::hscan),
+    // sets
+    spec("sadd", -3, WM, ONE, set::sadd),
+    spec("srem", -3, W, ONE, set::srem),
+    spec("sismember", 3, R, ONE, set::sismember),
+    spec("smismember", -3, R, ONE, set::smismember),
+    spec("smembers", 2, R, ONE, set::smembers),
+    spec("scard", 2, R, ONE, set::scard),
+    spec("spop", -2, W, ONE, set::spop),
+    spec("srandmember", -2, R, ONE, set::srandmember),
+    spec("smove", 4, W, (1, 2, 1), set::smove),
+    spec("sinter", -2, R, (1, -1, 1), set::sinter),
+    spec("sintercard", -3, R, NOKEY, set::sintercard),
+    spec("sunion", -2, R, (1, -1, 1), set::sunion),
+    spec("sdiff", -2, R, (1, -1, 1), set::sdiff),
+    spec("sinterstore", -3, WM, (1, -1, 1), set::sinterstore),
+    spec("sunionstore", -3, WM, (1, -1, 1), set::sunionstore),
+    spec("sdiffstore", -3, WM, (1, -1, 1), set::sdiffstore),
+    spec("sscan", -3, R, ONE, set::sscan),
     // keys
     spec("del", -2, W, ALL, keys::del),
     spec("unlink", -2, W, ALL, keys::del),

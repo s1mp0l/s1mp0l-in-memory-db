@@ -116,6 +116,7 @@ fn unknown_command_and_set_get() {
         .concat(),
     )
     .unwrap();
-    let exp = b"-ERR unknown command 'NOPE'\r\n+OK\r\n$1\r\nv\r\n$-1\r\n";
+    let exp =
+        b"-ERR unknown command 'NOPE', with args beginning with: \r\n+OK\r\n$1\r\nv\r\n$-1\r\n";
     assert_eq!(read_n(&mut c, exp.len()), exp);
 }

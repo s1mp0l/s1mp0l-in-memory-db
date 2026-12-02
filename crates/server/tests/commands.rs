@@ -1,0 +1,693 @@
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+#[derive(Debug, PartialEq, Clone)]
+enum R {
+    Simple(String),
+    Err(String),
+    Int(i64),
+    Bulk(Option<Vec<u8>>),
+    Arr(Option<Vec<R>>),
+}
+
+struct Client {
+    r: BufReader<TcpStream>,
+    _srv: Option<common::TestServer>,
+}
+
+fn b(s: &str) -> R {
+    R::Bulk(Some(s.as_bytes().to_vec()))
+}
+fn ok() -> R {
+    R::Simple("OK".into())
+}
+fn nil() -> R {
+    R::Bulk(None)
+}
+fn int(n: i64) -> R {
+    R::Int(n)
+}
+fn arr(v: Vec<R>) -> R {
+    R::Arr(Some(v))
+}
+fn err(s: &str) -> R {
+    R::Err(s.into())
+}
+
+const NOT_INT: &str = "ERR value is not an integer or out of range";
+
+impl Client {
+    fn new() -> Self {
+        let srv = common::TestServer::start();
+        let mut c = Self::connect(&srv);
+        c._srv = Some(srv);
+        c
+    }
+
+    fn connect(srv: &common::TestServer) -> Self {
+        let s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Client {
+            r: BufReader::new(s),
+            _srv: None,
+        }
+    }
+
+    fn send(&mut self, args: &[&[u8]]) {
+        let mut v = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            v.extend(format!("${}\r\n", a.len()).bytes());
+            v.extend_from_slice(a);
+            v.extend(b"\r\n");
+        }
+        self.r.get_mut().write_all(&v).unwrap();
+    }
+
+    fn line(&mut self) -> String {
+        let mut l = String::new();
+        self.r.read_line(&mut l).unwrap();
+        assert!(l.ends_with("\r\n"), "bad line {l:?}");
+        l.truncate(l.len() - 2);
+        l
+    }
+
+    fn read(&mut self) -> R {
+        let l = self.line();
+        let (t, rest) = l.split_at(1);
+        match t {
+            "+" => R::Simple(rest.into()),
+            "-" => R::Err(rest.into()),
+            ":" => R::Int(rest.parse().unwrap()),
+            "$" => {
+                let n: i64 = rest.parse().unwrap();
+                if n < 0 {
+                    return R::Bulk(None);
+                }
+                let mut buf = vec![0; n as usize + 2];
+                std::io::Read::read_exact(&mut self.r, &mut buf).unwrap();
+                buf.truncate(n as usize);
+                R::Bulk(Some(buf))
+            }
+            "*" => {
+                let n: i64 = rest.parse().unwrap();
+                if n < 0 {
+                    return R::Arr(None);
+                }
+                R::Arr(Some((0..n).map(|_| self.read()).collect()))
+            }
+            _ => panic!("bad reply {l:?}"),
+        }
+    }
+
+    fn cmd(&mut self, args: &[&str]) -> R {
+        let a: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+        self.send(&a);
+        self.read()
+    }
+
+    fn raw(&mut self, args: &[&[u8]]) -> R {
+        self.send(args);
+        self.read()
+    }
+}
+
+/// Sorted bulk strings of an array reply.
+fn sorted(r: R) -> Vec<String> {
+    let R::Arr(Some(v)) = r else {
+        panic!("not an array: {r:?}")
+    };
+    let mut out: Vec<String> = v
+        .into_iter()
+        .map(|e| match e {
+            R::Bulk(Some(b)) => String::from_utf8(b).unwrap(),
+            e => panic!("{e:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn dispatch_errors() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["PiNg"]), R::Simple("PONG".into()));
+    assert_eq!(c.cmd(&["ping", "hi"]), b("hi"));
+    assert_eq!(
+        c.cmd(&["get"]),
+        err("ERR wrong number of arguments for 'get' command")
+    );
+    assert_eq!(
+        c.cmd(&["GET", "a", "b"]),
+        err("ERR wrong number of arguments for 'get' command")
+    );
+    assert_eq!(
+        c.cmd(&["set", "a"]),
+        err("ERR wrong number of arguments for 'set' command")
+    );
+    assert_eq!(
+        c.cmd(&["mset", "a", "1", "b"]),
+        err("ERR wrong number of arguments for 'mset' command")
+    );
+    assert_eq!(
+        c.cmd(&["foo", "bar", "baz"]),
+        err("ERR unknown command 'foo', with args beginning with: 'bar' 'baz' ")
+    );
+    assert!(matches!(c.cmd(&["hello"]), R::Err(e) if e.starts_with("ERR unknown command")));
+}
+
+#[test]
+fn set_get_options() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["get", "k"]), nil());
+    assert_eq!(c.cmd(&["set", "k", "v"]), ok());
+    assert_eq!(c.cmd(&["get", "k"]), b("v"));
+    // NX / XX
+    assert_eq!(c.cmd(&["set", "k", "x", "NX"]), nil());
+    assert_eq!(c.cmd(&["get", "k"]), b("v"));
+    assert_eq!(c.cmd(&["set", "n", "1", "nx"]), ok());
+    assert_eq!(c.cmd(&["set", "missing", "1", "XX"]), nil());
+    assert_eq!(c.cmd(&["get", "missing"]), nil());
+    assert_eq!(c.cmd(&["set", "k", "w", "xx"]), ok());
+    assert_eq!(c.cmd(&["get", "k"]), b("w"));
+    // GET
+    assert_eq!(c.cmd(&["set", "k", "z", "GET"]), b("w"));
+    assert_eq!(c.cmd(&["set", "fresh", "1", "GET"]), nil());
+    assert_eq!(c.cmd(&["get", "fresh"]), b("1"));
+    assert_eq!(c.cmd(&["set", "k", "q", "NX", "GET"]), b("z"));
+    assert_eq!(c.cmd(&["get", "k"]), b("z"));
+    assert_eq!(c.cmd(&["set", "nokey", "q", "XX", "GET"]), nil());
+    assert_eq!(c.cmd(&["exists", "nokey"]), int(0));
+    // syntax errors
+    for args in [
+        &["set", "k", "v", "NX", "XX"][..],
+        &["set", "k", "v", "XX", "NX"],
+        &["set", "k", "v", "foo"],
+        &["set", "k", "v", "EX"],
+        &["set", "k", "v", "EX", "10", "PX", "10"],
+        &["set", "k", "v", "KEEPTTL", "EX", "10"],
+        &["set", "k", "v", "EX", "10", "KEEPTTL"],
+    ] {
+        assert_eq!(c.cmd(args), err("ERR syntax error"), "{args:?}");
+    }
+    assert_eq!(c.cmd(&["set", "k", "v", "EX", "abc"]), err(NOT_INT));
+    for t in ["0", "-1"] {
+        assert_eq!(
+            c.cmd(&["set", "k", "v", "EX", t]),
+            err("ERR invalid expire time in 'set' command")
+        );
+    }
+    assert_eq!(
+        c.cmd(&["set", "k", "v", "EX", "9223372036854775807"]),
+        err("ERR invalid expire time in 'set' command")
+    );
+    // Syntax failures must not modify the key.
+    assert_eq!(c.cmd(&["get", "k"]), b("z"));
+}
+
+#[test]
+fn binary_safe_values() {
+    let mut c = Client::new();
+    let v: Vec<u8> = (0..=255u8).collect();
+    assert_eq!(c.raw(&[b"SET", b"bin\0key", &v]), ok());
+    assert_eq!(c.raw(&[b"GET", b"bin\0key"]), R::Bulk(Some(v.clone())));
+    assert_eq!(c.cmd(&["strlen", "bin\0key"]), int(256));
+    assert_eq!(c.raw(&[b"SET", b"empty", b""]), ok());
+    assert_eq!(c.cmd(&["get", "empty"]), b(""));
+    assert_eq!(c.cmd(&["strlen", "empty"]), int(0));
+    assert_eq!(c.cmd(&["exists", "empty"]), int(1));
+}
+
+#[test]
+fn getset_getdel_setnx() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["getset", "k", "a"]), nil());
+    assert_eq!(c.cmd(&["getset", "k", "b"]), b("a"));
+    assert_eq!(c.cmd(&["get", "k"]), b("b"));
+    assert_eq!(c.cmd(&["getdel", "k"]), b("b"));
+    assert_eq!(c.cmd(&["getdel", "k"]), nil());
+    assert_eq!(c.cmd(&["exists", "k"]), int(0));
+    assert_eq!(c.cmd(&["setnx", "k", "1"]), int(1));
+    assert_eq!(c.cmd(&["setnx", "k", "2"]), int(0));
+    assert_eq!(c.cmd(&["get", "k"]), b("1"));
+    assert_eq!(
+        c.cmd(&["getdel", "a", "b"]),
+        err("ERR wrong number of arguments for 'getdel' command")
+    );
+}
+
+#[test]
+fn mget_mset_msetnx() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["mset", "a", "1", "b", "2", "a", "3"]), ok());
+    assert_eq!(
+        c.cmd(&["mget", "a", "b", "c", "a"]),
+        arr(vec![b("3"), b("2"), nil(), b("3")])
+    );
+    assert_eq!(c.cmd(&["msetnx", "x", "1", "b", "9"]), int(0));
+    assert_eq!(c.cmd(&["exists", "x"]), int(0));
+    assert_eq!(c.cmd(&["get", "b"]), b("2"));
+    assert_eq!(c.cmd(&["msetnx", "x", "1", "y", "2"]), int(1));
+    assert_eq!(c.cmd(&["mget", "x", "y"]), arr(vec![b("1"), b("2")]));
+    assert_eq!(
+        c.cmd(&["msetnx", "x", "1", "y"]),
+        err("ERR wrong number of arguments for 'msetnx' command")
+    );
+}
+
+#[test]
+fn append_strlen() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["strlen", "k"]), int(0));
+    assert_eq!(c.cmd(&["append", "k", "Hello"]), int(5));
+    assert_eq!(c.cmd(&["append", "k", " World"]), int(11));
+    assert_eq!(c.cmd(&["get", "k"]), b("Hello World"));
+    assert_eq!(c.cmd(&["strlen", "k"]), int(11));
+    assert_eq!(c.cmd(&["append", "e", ""]), int(0));
+    assert_eq!(c.cmd(&["exists", "e"]), int(1));
+    // append to a counter keeps working as a string
+    c.cmd(&["set", "n", "10"]);
+    assert_eq!(c.cmd(&["append", "n", "5"]), int(3));
+    assert_eq!(c.cmd(&["incr", "n"]), int(106));
+}
+
+#[test]
+fn getrange() {
+    let mut c = Client::new();
+    c.cmd(&["set", "s", "This is a string"]);
+    let cases: &[(&str, &str, &str)] = &[
+        ("0", "3", "This"),
+        ("-3", "-1", "ing"),
+        ("0", "-1", "This is a string"),
+        ("10", "100", "string"),
+        ("-100", "5", "This i"),
+        ("-100", "-1", "This is a string"),
+        ("5", "3", ""),
+        ("-1", "-3", ""),
+        ("-3", "-5", ""),
+        ("100", "200", ""),
+        ("-100", "-50", "T"),
+        ("0", "0", "T"),
+        ("15", "15", "g"),
+        ("16", "20", ""),
+        ("0", "-100", "T"),
+        ("-1", "-1", "g"),
+    ];
+    for (s, e, want) in cases {
+        assert_eq!(c.cmd(&["getrange", "s", s, e]), b(want), "{s} {e}");
+    }
+    assert_eq!(c.cmd(&["getrange", "none", "0", "-1"]), b(""));
+    c.cmd(&["set", "empty", ""]);
+    assert_eq!(c.cmd(&["getrange", "empty", "0", "-1"]), b(""));
+    assert_eq!(c.cmd(&["getrange", "s", "a", "1"]), err(NOT_INT));
+    assert_eq!(c.cmd(&["getrange", "s", "0", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["getrange", "s", "-9223372036854775808", "-1"]),
+        b("This is a string")
+    );
+}
+
+#[test]
+fn setrange() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["setrange", "k", "0", ""]), int(0));
+    assert_eq!(c.cmd(&["exists", "k"]), int(0));
+    assert_eq!(c.cmd(&["setrange", "k", "5", ""]), int(0));
+    assert_eq!(c.cmd(&["exists", "k"]), int(0));
+    assert_eq!(c.cmd(&["setrange", "k", "3", "ab"]), int(5));
+    assert_eq!(c.raw(&[b"GET", b"k"]), R::Bulk(Some(b"\0\0\0ab".to_vec())));
+    assert_eq!(c.cmd(&["setrange", "k", "1", "XYZW"]), int(5));
+    assert_eq!(c.raw(&[b"GET", b"k"]), R::Bulk(Some(b"\0XYZW".to_vec())));
+    c.cmd(&["set", "s", "Hello World"]);
+    assert_eq!(c.cmd(&["setrange", "s", "6", "Redis"]), int(11));
+    assert_eq!(c.cmd(&["get", "s"]), b("Hello Redis"));
+    assert_eq!(c.cmd(&["setrange", "s", "11", "!!"]), int(13));
+    assert_eq!(c.cmd(&["get", "s"]), b("Hello Redis!!"));
+    assert_eq!(c.cmd(&["setrange", "s", "0", ""]), int(13));
+    assert_eq!(
+        c.cmd(&["setrange", "s", "-1", "a"]),
+        err("ERR offset is out of range")
+    );
+    assert_eq!(c.cmd(&["setrange", "s", "x", "a"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["setrange", "s", "536870911", "ab"]),
+        err("ERR string exceeds maximum allowed size (proto-max-bulk-len)")
+    );
+    assert_eq!(c.cmd(&["strlen", "s"]), int(13));
+}
+
+#[test]
+fn incr_decr() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["incr", "n"]), int(1));
+    assert_eq!(c.cmd(&["incr", "n"]), int(2));
+    assert_eq!(c.cmd(&["decr", "n"]), int(1));
+    assert_eq!(c.cmd(&["incrby", "n", "10"]), int(11));
+    assert_eq!(c.cmd(&["decrby", "n", "20"]), int(-9));
+    assert_eq!(c.cmd(&["decr", "fresh"]), int(-1));
+    assert_eq!(c.cmd(&["incrby", "n", "9"]), int(0));
+    assert_eq!(c.cmd(&["get", "n"]), b("0"));
+    assert_eq!(c.cmd(&["incrby", "n", "x"]), err(NOT_INT));
+    assert_eq!(c.cmd(&["incrby", "n", "1.5"]), err(NOT_INT));
+    assert_eq!(c.cmd(&["decrby", "n", "x"]), err(NOT_INT));
+    // bad stored values
+    for bad in [
+        " 11",
+        "11 ",
+        "+1",
+        "01",
+        "1.5",
+        "abc",
+        "",
+        "-0",
+        "9223372036854775808",
+    ] {
+        c.cmd(&["set", "bad", bad]);
+        assert_eq!(c.cmd(&["incr", "bad"]), err(NOT_INT), "{bad:?}");
+        assert_eq!(c.cmd(&["get", "bad"]), b(bad));
+    }
+    // overflow
+    let ovf = err("ERR increment or decrement would overflow");
+    c.cmd(&["set", "m", "9223372036854775807"]);
+    assert_eq!(c.cmd(&["incr", "m"]), ovf);
+    assert_eq!(c.cmd(&["incrby", "m", "1"]), ovf);
+    assert_eq!(c.cmd(&["get", "m"]), b("9223372036854775807"));
+    assert_eq!(c.cmd(&["decr", "m"]), int(i64::MAX - 1));
+    c.cmd(&["set", "m", "-9223372036854775808"]);
+    assert_eq!(c.cmd(&["decr", "m"]), ovf);
+    assert_eq!(c.cmd(&["incrby", "m", "-1"]), ovf);
+    assert_eq!(c.cmd(&["incr", "m"]), int(i64::MIN + 1));
+    assert_eq!(
+        c.cmd(&["incrby", "fresh2", "9223372036854775807"]),
+        int(i64::MAX)
+    );
+    assert_eq!(c.cmd(&["incrby", "fresh2", "1"]), ovf);
+    assert_eq!(
+        c.cmd(&["decrby", "z", "-9223372036854775808"]),
+        err("ERR decrement would overflow")
+    );
+    assert_eq!(
+        c.cmd(&["decrby", "z", "9223372036854775807"]),
+        int(-i64::MAX)
+    );
+    assert_eq!(c.cmd(&["incrby", "z", "-2"]), ovf);
+    // string longer than an i64
+    c.cmd(&["set", "long", "123456789012345678901234567890"]);
+    assert_eq!(c.cmd(&["incr", "long"]), err(NOT_INT));
+}
+
+#[test]
+fn incrbyfloat() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "1.5"]), b("1.5"));
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "1.5"]), b("3"));
+    assert_eq!(c.cmd(&["get", "f"]), b("3"));
+    c.cmd(&["set", "f", "10.50"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "0.1"]), b("10.6"));
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "-5"]), b("5.6"));
+    c.cmd(&["set", "f", "5.0e3"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "2.0e2"]), b("5200"));
+    c.cmd(&["set", "f", "0"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "0.1"]), b("0.1"));
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "0.2"]), b("0.3"));
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "-0.3"]), b("0"));
+    // integer counter accepts float increments, and INCR after float result works
+    c.cmd(&["set", "i", "5"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "i", "1"]), b("6"));
+    assert_eq!(c.cmd(&["incr", "i"]), int(7));
+    // errors
+    let nf = err("ERR value is not a valid float");
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "abc"]), nf);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", " 1"]), nf);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "1 "]), nf);
+    assert_eq!(c.cmd(&["incrbyfloat", "f", "nan"]), nf);
+    c.cmd(&["set", "s", "abc"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "s", "1"]), nf);
+    c.cmd(&["set", "s", " 1"]);
+    assert_eq!(c.cmd(&["incrbyfloat", "s", "1"]), nf);
+    c.cmd(&["set", "z", "1"]);
+    let inf = err("ERR increment would produce NaN or Infinity");
+    assert_eq!(c.cmd(&["incrbyfloat", "z", "+inf"]), inf);
+    assert_eq!(c.cmd(&["incrbyfloat", "z", "-inf"]), inf);
+    assert_eq!(c.cmd(&["incrbyfloat", "z", "1e999"]), inf);
+    assert_eq!(c.cmd(&["get", "z"]), b("1"));
+}
+
+#[test]
+fn del_unlink_exists_type() {
+    let mut c = Client::new();
+    c.cmd(&["mset", "a", "1", "b", "2", "c", "3"]);
+    assert_eq!(c.cmd(&["exists", "a", "b", "z", "a"]), int(3));
+    assert_eq!(c.cmd(&["type", "a"]), R::Simple("string".into()));
+    assert_eq!(c.cmd(&["type", "z"]), R::Simple("none".into()));
+    assert_eq!(c.cmd(&["del", "a", "z", "a"]), int(1));
+    assert_eq!(c.cmd(&["unlink", "b", "c", "z"]), int(2));
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    assert_eq!(
+        c.cmd(&["del"]),
+        err("ERR wrong number of arguments for 'del' command")
+    );
+    assert_eq!(
+        c.cmd(&["exists"]),
+        err("ERR wrong number of arguments for 'exists' command")
+    );
+}
+
+#[test]
+fn rename_family() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["rename", "a", "b"]), err("ERR no such key"));
+    assert_eq!(c.cmd(&["renamenx", "a", "b"]), err("ERR no such key"));
+    c.cmd(&["set", "a", "1"]);
+    assert_eq!(c.cmd(&["rename", "a", "a"]), ok());
+    assert_eq!(c.cmd(&["renamenx", "a", "a"]), int(0));
+    assert_eq!(c.cmd(&["rename", "a", "b"]), ok());
+    assert_eq!(c.cmd(&["exists", "a"]), int(0));
+    assert_eq!(c.cmd(&["get", "b"]), b("1"));
+    c.cmd(&["set", "c", "2"]);
+    assert_eq!(c.cmd(&["renamenx", "b", "c"]), int(0));
+    assert_eq!(c.cmd(&["get", "b"]), b("1"));
+    assert_eq!(c.cmd(&["get", "c"]), b("2"));
+    assert_eq!(c.cmd(&["rename", "b", "c"]), ok());
+    assert_eq!(c.cmd(&["get", "c"]), b("1"));
+    assert_eq!(c.cmd(&["renamenx", "c", "d"]), int(1));
+    assert_eq!(c.cmd(&["get", "d"]), b("1"));
+    assert_eq!(c.cmd(&["dbsize"]), int(1));
+}
+
+#[test]
+fn randomkey_dbsize_flush() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["randomkey"]), nil());
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    c.cmd(&["mset", "a", "1", "b", "2", "c", "3"]);
+    assert_eq!(c.cmd(&["dbsize"]), int(3));
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let R::Bulk(Some(k)) = c.cmd(&["randomkey"]) else {
+            panic!()
+        };
+        seen.insert(k);
+    }
+    assert_eq!(seen.len(), 3, "randomkey should reach all keys");
+    assert_eq!(c.cmd(&["flushdb", "bogus"]), err("ERR syntax error"));
+    assert_eq!(c.cmd(&["flushdb", "async", "x"]), err("ERR syntax error"));
+    assert_eq!(c.cmd(&["flushdb", "ASYNC"]), ok());
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    c.cmd(&["set", "a", "1"]);
+    assert_eq!(c.cmd(&["flushdb", "sync"]), ok());
+    assert_eq!(c.cmd(&["flushdb"]), ok());
+    assert_eq!(c.cmd(&["randomkey"]), nil());
+}
+
+#[test]
+fn select_and_isolation() {
+    let mut c = Client::new();
+    c.cmd(&["set", "k", "db0"]);
+    assert_eq!(c.cmd(&["select", "9"]), ok());
+    assert_eq!(c.cmd(&["get", "k"]), nil());
+    c.cmd(&["set", "k", "db9"]);
+    assert_eq!(c.cmd(&["select", "15"]), ok());
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    assert_eq!(
+        c.cmd(&["select", "16"]),
+        err("ERR DB index is out of range")
+    );
+    assert_eq!(
+        c.cmd(&["select", "-1"]),
+        err("ERR DB index is out of range")
+    );
+    assert_eq!(c.cmd(&["select", "x"]), err(NOT_INT));
+    // failed SELECT keeps the current db
+    c.cmd(&["set", "k", "db15"]);
+    assert_eq!(c.cmd(&["select", "9"]), ok());
+    assert_eq!(c.cmd(&["get", "k"]), b("db9"));
+    assert_eq!(c.cmd(&["select", "0"]), ok());
+    assert_eq!(c.cmd(&["get", "k"]), b("db0"));
+    // other connections start in db 0
+    let mut c2 = Client::connect(c._srv.as_ref().unwrap());
+    assert_eq!(c2.cmd(&["get", "k"]), b("db0"));
+    // FLUSHDB only affects the current db
+    c.cmd(&["select", "9"]);
+    c.cmd(&["flushdb"]);
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    assert_eq!(c2.cmd(&["get", "k"]), b("db0"));
+    // FLUSHALL clears all
+    c.cmd(&["select", "15"]);
+    assert_eq!(c.cmd(&["get", "k"]), b("db15"));
+    assert_eq!(c.cmd(&["flushall"]), ok());
+    assert_eq!(c.cmd(&["dbsize"]), int(0));
+    assert_eq!(c2.cmd(&["dbsize"]), int(0));
+    assert_eq!(c.cmd(&["flushall", "nope"]), err("ERR syntax error"));
+}
+
+#[test]
+fn keys_glob() {
+    let mut c = Client::new();
+    for k in [
+        "hello", "hallo", "hillo", "hllo", "heeeello", "h*llo", "foo", "foobar", "a-b",
+    ] {
+        c.cmd(&["set", k, "1"]);
+    }
+    let k = |c: &mut Client, p: &str| sorted(c.cmd(&["keys", p]));
+    assert_eq!(k(&mut c, "*").len(), 9);
+    assert_eq!(k(&mut c, "h?llo"), ["h*llo", "hallo", "hello", "hillo"]);
+    assert_eq!(
+        k(&mut c, "h*llo"),
+        ["h*llo", "hallo", "heeeello", "hello", "hillo", "hllo"]
+    );
+    assert_eq!(k(&mut c, "h[ae]llo"), ["hallo", "hello"]);
+    assert_eq!(k(&mut c, "h[^e]llo"), ["h*llo", "hallo", "hillo"]);
+    assert_eq!(k(&mut c, "h[a-b]llo"), ["hallo"]);
+    assert_eq!(k(&mut c, "h\\*llo"), ["h*llo"]);
+    assert_eq!(k(&mut c, "foo*"), ["foo", "foobar"]);
+    assert_eq!(k(&mut c, "nomatch*"), Vec::<String>::new());
+    assert_eq!(k(&mut c, ""), Vec::<String>::new());
+    assert_eq!(
+        c.cmd(&["keys", "*", "extra"]),
+        err("ERR wrong number of arguments for 'keys' command")
+    );
+}
+
+#[test]
+fn stubs() {
+    let mut c = Client::new();
+    assert_eq!(c.cmd(&["command"]), arr(vec![]));
+    assert_eq!(c.cmd(&["command", "docs"]), arr(vec![]));
+    assert_eq!(c.cmd(&["COMMAND", "DOCS", "get"]), arr(vec![]));
+    assert_eq!(c.cmd(&["config", "set", "save", ""]), ok());
+    assert_eq!(
+        c.cmd(&["config", "set", "save"]),
+        err("ERR wrong number of arguments for 'config|set' command")
+    );
+    assert_eq!(
+        c.cmd(&["config", "get", "databases"]),
+        arr(vec![b("databases"), b("16")])
+    );
+    assert_eq!(c.cmd(&["config", "get", "nonexistent"]), arr(vec![]));
+    assert_eq!(
+        c.cmd(&["config", "bogus"]),
+        err("ERR unknown subcommand 'bogus'. Try CONFIG HELP.")
+    );
+    let R::Arr(Some(all)) = c.cmd(&["config", "get", "*"]) else {
+        panic!()
+    };
+    assert!(all.len() >= 2 && all.len() % 2 == 0);
+    let R::Bulk(Some(info)) = c.cmd(&["info"]) else {
+        panic!()
+    };
+    let info = String::from_utf8(info).unwrap();
+    assert!(info.contains("redis_version:") && info.contains("# Keyspace"));
+    c.cmd(&["set", "a", "1"]);
+    let R::Bulk(Some(info)) = c.cmd(&["info", "keyspace"]) else {
+        panic!()
+    };
+    assert!(String::from_utf8(info).unwrap().contains("db0:keys=1,"));
+    // CLIENT
+    assert_eq!(c.cmd(&["client", "setinfo", "LIB-NAME", "x"]), ok());
+    assert_eq!(c.cmd(&["client", "setinfo", "LIB-VER", "1"]), ok());
+    assert!(matches!(
+        c.cmd(&["client", "setinfo", "foo", "1"]),
+        R::Err(_)
+    ));
+    assert_eq!(c.cmd(&["client", "getname"]), nil());
+    assert_eq!(c.cmd(&["client", "setname", "myconn"]), ok());
+    assert_eq!(c.cmd(&["client", "getname"]), b("myconn"));
+    assert_eq!(
+        c.cmd(&["client", "setname", "has space"]),
+        err("ERR Client names cannot contain spaces, newlines or special characters.")
+    );
+    assert_eq!(c.cmd(&["client", "setname", ""]), ok());
+    assert_eq!(c.cmd(&["client", "getname"]), nil());
+}
+
+#[test]
+fn quit_closes_connection() {
+    let mut c = Client::new();
+    c.send(&[b"QUIT"]);
+    c.send(&[b"PING"]);
+    assert_eq!(c.read(), ok());
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut c.r, &mut rest).unwrap();
+    assert!(
+        rest.is_empty(),
+        "commands after QUIT must not run: {rest:?}"
+    );
+}
+
+#[test]
+fn pipelined_mixed_commands() {
+    let mut c = Client::new();
+    for i in 0..100 {
+        c.send(&[b"INCR", b"n"]);
+        c.send(&[b"SET", format!("k{i}").as_bytes(), b"v"]);
+    }
+    for i in 0..100 {
+        assert_eq!(c.read(), int(i + 1));
+        assert_eq!(c.read(), ok());
+    }
+    assert_eq!(c.cmd(&["dbsize"]), int(101));
+}
+
+#[test]
+fn copy_move_substr() {
+    let mut c = Client::new();
+    c.cmd(&["set", "a", "foobar"]);
+    assert_eq!(c.cmd(&["substr", "a", "0", "2"]), b("foo"));
+    assert_eq!(c.cmd(&["copy", "a", "b"]), int(1));
+    assert_eq!(c.cmd(&["copy", "a", "b"]), int(0));
+    assert_eq!(
+        c.cmd(&["copy", "a", "a"]),
+        err("ERR source and destination objects are the same")
+    );
+    assert_eq!(c.cmd(&["copy", "nokey", "z"]), int(0));
+    c.cmd(&["set", "b", "other"]);
+    assert_eq!(c.cmd(&["copy", "a", "b", "REPLACE"]), int(1));
+    assert_eq!(c.cmd(&["get", "b"]), b("foobar"));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "10"]), int(1));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "10"]), int(0));
+    assert_eq!(c.cmd(&["copy", "a", "a", "DB", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["copy", "a", "a", "DB", "16"]),
+        err("ERR DB index is out of range")
+    );
+    assert_eq!(c.cmd(&["move", "a", "10"]), int(0)); // exists in target
+    assert_eq!(c.cmd(&["move", "b", "10"]), int(1));
+    assert_eq!(c.cmd(&["exists", "b"]), int(0));
+    assert_eq!(c.cmd(&["move", "b", "10"]), int(0));
+    assert_eq!(
+        c.cmd(&["move", "a", "0"]),
+        err("ERR source and destination objects are the same")
+    );
+    assert_eq!(c.cmd(&["move", "a", "x"]), err(NOT_INT));
+    assert_eq!(
+        c.cmd(&["move", "a", "99"]),
+        err("ERR DB index is out of range")
+    );
+    c.cmd(&["select", "10"]);
+    assert_eq!(c.cmd(&["get", "b"]), b("foobar"));
+    assert_eq!(c.cmd(&["dbsize"]), int(2));
+    assert_eq!(c.cmd(&["function", "flush"]), ok());
+}

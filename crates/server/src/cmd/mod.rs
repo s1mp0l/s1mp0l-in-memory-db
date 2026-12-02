@@ -1,0 +1,339 @@
+//! Command table, dispatch and the per-command context.
+
+mod keys;
+mod server;
+mod string;
+
+use crate::db::Db;
+use bitflags::bitflags;
+use bytes::{Bytes, BytesMut};
+use resp::RespWrite;
+use std::collections::HashMap;
+
+pub const ERR_WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+pub const ERR_NOT_INT: &str = "ERR value is not an integer or out of range";
+pub const ERR_NOT_FLOAT: &str = "ERR value is not a valid float";
+pub const ERR_SYNTAX: &str = "ERR syntax error";
+pub const ERR_NO_KEY: &str = "ERR no such key";
+
+pub const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CmdFlags: u16 {
+        const WRITE    = 1 << 0;
+        const READONLY = 1 << 1;
+        const DENYOOM  = 1 << 2;
+        const ADMIN    = 1 << 3;
+        const BLOCKING = 1 << 4;
+        const NO_MULTI = 1 << 5;
+    }
+}
+
+/// Per-connection state visible to commands.
+#[derive(Default)]
+pub struct ClientState {
+    pub db: usize,
+    pub name: Option<Bytes>,
+    /// Close the connection after flushing replies (QUIT).
+    pub close: bool,
+}
+
+/// Side effects a handler asks the event loop to apply after it returns.
+#[derive(Debug)]
+pub enum Effect {
+    /// Empty every database (FLUSHALL).
+    FlushAll,
+}
+
+pub struct Ctx<'a> {
+    /// The database selected by the client.
+    pub db: &'a mut Db,
+    /// Databases before and after the selected one (for COPY / MOVE).
+    pub before: &'a mut [Db],
+    pub after: &'a mut [Db],
+    pub out: &'a mut BytesMut,
+    pub client: &'a mut ClientState,
+    #[allow(dead_code)] // used by TTL (stage 4)
+    pub now_ms: u64,
+    #[allow(dead_code)] // used by persistence / replication (later stages)
+    pub dirty: u64,
+    pub effects: Vec<Effect>,
+}
+
+impl Ctx<'_> {
+    /// A database other than the selected one.
+    pub fn other_db(&mut self, idx: usize) -> Option<&mut Db> {
+        let cur = self.client.db;
+        if idx < cur {
+            self.before.get_mut(idx)
+        } else if idx > cur {
+            self.after.get_mut(idx - cur - 1)
+        } else {
+            None
+        }
+    }
+}
+
+pub type Handler = fn(&mut Ctx, &[Bytes]);
+
+pub struct CommandSpec {
+    pub name: &'static str,
+    /// 2 = exactly 2 including the command name; -3 = at least 3.
+    pub arity: i16,
+    #[allow(dead_code)] // used by MULTI / OOM / ACL checks (later stages)
+    pub flags: CmdFlags,
+    #[allow(dead_code)] // used for shard selection (stage 9)
+    pub first_key: i8,
+    #[allow(dead_code)]
+    pub last_key: i8,
+    #[allow(dead_code)]
+    pub key_step: i8,
+    pub handler: Handler,
+}
+
+const fn spec(
+    name: &'static str,
+    arity: i16,
+    flags: CmdFlags,
+    keys: (i8, i8, i8),
+    handler: Handler,
+) -> CommandSpec {
+    CommandSpec {
+        name,
+        arity,
+        flags,
+        first_key: keys.0,
+        last_key: keys.1,
+        key_step: keys.2,
+        handler,
+    }
+}
+
+const NOKEY: (i8, i8, i8) = (0, 0, 0);
+const ONE: (i8, i8, i8) = (1, 1, 1);
+const ALL: (i8, i8, i8) = (1, -1, 1);
+const R: CmdFlags = CmdFlags::READONLY;
+const W: CmdFlags = CmdFlags::WRITE;
+const WM: CmdFlags = CmdFlags::WRITE.union(CmdFlags::DENYOOM);
+const A: CmdFlags = CmdFlags::ADMIN;
+
+pub static COMMANDS: &[CommandSpec] = &[
+    // strings
+    spec("get", 2, R, ONE, string::get),
+    spec("set", -3, WM, ONE, string::set),
+    spec("setnx", 3, WM, ONE, string::setnx),
+    spec("getset", 3, WM, ONE, string::getset),
+    spec("getdel", 2, W, ONE, string::getdel),
+    spec("mget", -2, R, ALL, string::mget),
+    spec("mset", -3, WM, (1, -1, 2), string::mset),
+    spec("msetnx", -3, WM, (1, -1, 2), string::msetnx),
+    spec("append", 3, WM, ONE, string::append),
+    spec("strlen", 2, R, ONE, string::strlen),
+    spec("getrange", 4, R, ONE, string::getrange),
+    spec("substr", 4, R, ONE, string::getrange),
+    spec("setrange", 4, WM, ONE, string::setrange),
+    spec("incr", 2, WM, ONE, string::incr),
+    spec("decr", 2, WM, ONE, string::decr),
+    spec("incrby", 3, WM, ONE, string::incrby),
+    spec("decrby", 3, WM, ONE, string::decrby),
+    spec("incrbyfloat", 3, WM, ONE, string::incrbyfloat),
+    // keys
+    spec("del", -2, W, ALL, keys::del),
+    spec("unlink", -2, W, ALL, keys::del),
+    spec("exists", -2, R, ALL, keys::exists),
+    spec("type", 2, R, ONE, keys::type_),
+    spec("copy", -3, WM, (1, 2, 1), keys::copy),
+    spec("move", 3, W, ONE, keys::move_),
+    spec("rename", 3, W, (1, 2, 1), keys::rename),
+    spec("renamenx", 3, W, (1, 2, 1), keys::renamenx),
+    spec("randomkey", 1, R, NOKEY, keys::randomkey),
+    spec("dbsize", 1, R, NOKEY, keys::dbsize),
+    spec("flushdb", -1, W, NOKEY, keys::flushdb),
+    spec("flushall", -1, W, NOKEY, keys::flushall),
+    spec("keys", 2, R, NOKEY, keys::keys),
+    spec("select", 2, CmdFlags::empty(), NOKEY, server::select),
+    // server
+    spec("ping", -1, R, NOKEY, server::ping),
+    spec("echo", 2, R, NOKEY, server::echo),
+    spec("command", -1, R, NOKEY, server::command),
+    spec("config", -2, A, NOKEY, server::config),
+    spec("info", -1, R, NOKEY, server::info),
+    spec("client", -2, A, NOKEY, server::client),
+    spec("quit", -1, CmdFlags::empty(), NOKEY, server::quit),
+    spec("function", -2, A, NOKEY, server::function),
+];
+
+pub struct CommandTable {
+    map: HashMap<String, &'static CommandSpec>,
+}
+
+impl Default for CommandTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandTable {
+    pub fn new() -> Self {
+        // Keys are upper-case names.
+        let map = COMMANDS
+            .iter()
+            .map(|c| (c.name.to_ascii_uppercase(), c))
+            .collect();
+        CommandTable { map }
+    }
+
+    pub fn lookup(&self, name: &[u8]) -> Option<&'static CommandSpec> {
+        let mut buf = [0u8; 32];
+        let dst = buf.get_mut(..name.len())?;
+        dst.copy_from_slice(name);
+        dst.make_ascii_uppercase();
+        self.map.get(std::str::from_utf8(dst).ok()?).copied()
+    }
+
+    /// Look up, check arity and run the handler.
+    pub fn execute(&self, ctx: &mut Ctx, argv: &[Bytes]) {
+        let Some(name) = argv.first() else { return };
+        let Some(spec) = self.lookup(name) else {
+            unknown_command(ctx.out, argv);
+            return;
+        };
+        let n = argv.len() as i32;
+        let arity = spec.arity as i32;
+        if (arity > 0 && n != arity) || n < -arity {
+            wrong_args(ctx.out, spec.name);
+            return;
+        }
+        (spec.handler)(ctx, argv);
+    }
+}
+
+pub fn wrong_args(out: &mut BytesMut, name: &str) {
+    out.error(&format!(
+        "ERR wrong number of arguments for '{}' command",
+        name.to_ascii_lowercase()
+    ));
+}
+
+fn clip(b: &[u8], max: usize) -> String {
+    String::from_utf8_lossy(&b[..b.len().min(max)]).replace(['\r', '\n'], " ")
+}
+
+fn unknown_command(out: &mut BytesMut, argv: &[Bytes]) {
+    let mut args = String::new();
+    for a in &argv[1..] {
+        if args.len() >= 128 {
+            break;
+        }
+        args.push_str(&format!("'{}' ", clip(a, 128 - args.len())));
+    }
+    out.error(&format!(
+        "ERR unknown command '{}', with args beginning with: {}",
+        clip(&argv[0], 128),
+        args
+    ));
+}
+
+/// Strict integer parse like Redis `string2ll`: no spaces, no `+`, no leading zeros.
+pub fn parse_i64(b: &[u8]) -> Option<i64> {
+    let digits = b.strip_prefix(b"-").unwrap_or(b);
+    match digits {
+        [] => return None,
+        [b'0'] => {
+            if b.len() != 1 {
+                return None; // "-0"
+            }
+        }
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {}
+        _ => return None,
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// Run a handler against a fresh context (unit-test helper): returns the raw reply.
+#[cfg(test)]
+pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
+    thread_local! { static TABLE: CommandTable = CommandTable::new(); }
+    let argv: Vec<Bytes> = args
+        .iter()
+        .map(|a| Bytes::copy_from_slice(a.as_bytes()))
+        .collect();
+    let mut out = BytesMut::new();
+    let mut ctx = Ctx {
+        db,
+        before: &mut [],
+        after: &mut [],
+        out: &mut out,
+        client,
+        now_ms: 0,
+        dirty: 0,
+        effects: Vec::new(),
+    };
+    TABLE.with(|t| t.execute(&mut ctx, &argv));
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Value;
+
+    #[test]
+    fn parse_i64_strict() {
+        assert_eq!(parse_i64(b"0"), Some(0));
+        assert_eq!(parse_i64(b"-1"), Some(-1));
+        assert_eq!(parse_i64(b"9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_i64(b"-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_i64(b"9223372036854775808"), None);
+        for bad in ["", "-", "+1", "01", "-0", " 1", "1 ", "1.0", "0x1", "--1"] {
+            assert_eq!(parse_i64(bad.as_bytes()), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_case_insensitive_and_arity() {
+        let (mut db, mut c) = (Db::new(), ClientState::default());
+        assert_eq!(run(&mut db, &mut c, &["sEt", "a", "1"]), "+OK\r\n");
+        assert_eq!(run(&mut db, &mut c, &["GeT", "a"]), "$1\r\n1\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["get"]),
+            "-ERR wrong number of arguments for 'get' command\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["set", "a"]),
+            "-ERR wrong number of arguments for 'set' command\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["nope", "a", "b"]),
+            "-ERR unknown command 'nope', with args beginning with: 'a' 'b' \r\n"
+        );
+    }
+
+    #[test]
+    fn wrongtype_paths() {
+        let (mut db, mut c) = (Db::new(), ClientState::default());
+        db.set(b"l", Value::Other);
+        let wt = format!("-{ERR_WRONGTYPE}\r\n");
+        for args in [
+            &["get", "l"][..],
+            &["set", "l", "x", "get"],
+            &["getset", "l", "x"],
+            &["getdel", "l"],
+            &["append", "l", "x"],
+            &["strlen", "l"],
+            &["getrange", "l", "0", "1"],
+            &["setrange", "l", "0", "x"],
+            &["incr", "l"],
+            &["incrbyfloat", "l", "1"],
+        ] {
+            assert_eq!(run(&mut db, &mut c, args), wt, "{args:?}");
+        }
+        // SET GET failing on type must not overwrite.
+        assert_eq!(run(&mut db, &mut c, &["type", "l"]), "+list\r\n");
+        // MGET returns nil, SET without GET overwrites.
+        assert_eq!(run(&mut db, &mut c, &["mget", "l"]), "*1\r\n$-1\r\n");
+        assert_eq!(run(&mut db, &mut c, &["set", "l", "x"]), "+OK\r\n");
+        assert_eq!(run(&mut db, &mut c, &["type", "l"]), "+string\r\n");
+    }
+}

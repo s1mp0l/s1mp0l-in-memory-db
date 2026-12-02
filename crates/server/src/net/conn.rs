@@ -1,3 +1,4 @@
+use crate::cmd::ClientState;
 use bytes::BytesMut;
 use mio::net::TcpStream;
 use resp::Parser;
@@ -7,6 +8,7 @@ pub struct Conn {
     pub inbuf: BytesMut,
     pub out: BytesMut,
     pub parser: Parser,
+    pub state: ClientState,
     /// Flush `out`, then close (protocol error or peer EOF).
     pub closing: bool,
     /// Peer closed; close once input is drained and replies flushed.
@@ -28,6 +30,7 @@ impl Conn {
             inbuf: BytesMut::new(),
             out: BytesMut::new(),
             parser: Parser::new(),
+            state: ClientState::default(),
             closing: false,
             eof: false,
             want_write: false,

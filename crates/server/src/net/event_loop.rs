@@ -1,5 +1,6 @@
 use super::conn::Conn;
-use crate::cmd::{self, Store};
+use crate::cmd::{CommandTable, Ctx, Effect};
+use crate::db::{Db, NUM_DBS};
 use bytes::{Buf, BytesMut};
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token};
@@ -31,7 +32,9 @@ pub struct EventLoop {
     poll: Poll,
     listener: TcpListener,
     conns: Slab<Conn>,
-    store: Store,
+    dbs: Vec<Db>,
+    table: CommandTable,
+    now_ms: u64,
     pending_writes: Vec<usize>,
     resume: Vec<usize>,
     to_close: Vec<usize>,
@@ -59,7 +62,9 @@ impl EventLoop {
             poll,
             listener,
             conns: Slab::new(),
-            store: Store::new(),
+            dbs: (0..NUM_DBS).map(|_| Db::new()).collect(),
+            table: CommandTable::new(),
+            now_ms: 0,
             pending_writes: Vec::new(),
             resume: Vec::new(),
             to_close: Vec::new(),
@@ -82,6 +87,9 @@ impl EventLoop {
                 Err(e) => return Err(e),
             }
 
+            self.now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
             let mut accept = false;
             ready.clear();
             for ev in events.iter() {
@@ -208,7 +216,31 @@ impl EventLoop {
             match c.parser.parse(&mut c.inbuf) {
                 Ok(Some(argv)) => {
                     n_cmds += 1;
-                    cmd::execute(&mut self.store, &argv, &mut c.out);
+                    let (before, rest) = self.dbs.split_at_mut(c.state.db);
+                    let (db, after) = rest.split_first_mut().expect("db index in range");
+                    let mut ctx = Ctx {
+                        db,
+                        before,
+                        after,
+                        out: &mut c.out,
+                        client: &mut c.state,
+                        now_ms: self.now_ms,
+                        dirty: 0,
+                        effects: Vec::new(),
+                    };
+                    self.table.execute(&mut ctx, &argv);
+                    for e in ctx.effects {
+                        match e {
+                            Effect::FlushAll => self.dbs.iter_mut().for_each(|d| {
+                                d.clear();
+                            }),
+                        }
+                    }
+                    if c.state.close {
+                        c.closing = true;
+                        c.inbuf.clear();
+                        break;
+                    }
                     if c.out.len() > MAX_OUT_BUF {
                         self.mark_dead(key);
                         return;

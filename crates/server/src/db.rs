@@ -148,8 +148,35 @@ const SAMPLE: usize = 20;
 /// The clock is read once per this many sample rounds.
 const CLOCK_CHECK_EVERY: u32 = 16;
 
+/// What a blocked client waits for: a non-empty value of this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    List,
+    ZSet,
+}
+
+/// A client watching a key (WATCH).
+struct Watcher {
+    client: usize,
+    /// The key was already logically expired when WATCH ran: its deletion by expiry is not a
+    /// change (Redis `watchedKey.expired`).
+    expired: bool,
+}
+
 pub struct Db {
     dict: Dict<Bytes, Entry>,
+    /// WATCH: key -> clients watching it in this database.
+    watched: HashMap<Bytes, Vec<Watcher>>,
+    /// Clients one of whose watched keys in this database changed since WATCH.
+    cas_dirty: HashSet<usize>,
+    /// Blocking commands: key -> clients waiting on it, in blocking order.
+    blocking: HashMap<Bytes, VecDeque<usize>>,
+    /// Keys with waiters that were touched since the event loop last served them.
+    ready: Vec<Bytes>,
+    ready_set: HashSet<Bytes>,
+    /// Keys opened for writing by the current command (`lookup_write` and friends) that someone
+    /// watches or waits on; touched at the end of the command only if it changed data.
+    soft_touched: Vec<Bytes>,
     /// Second index: only the keys that have a TTL (the value is unused).
     expires: Dict<Bytes, ()>,
     /// Time seen by every command of the current loop iteration.
@@ -173,6 +200,12 @@ impl Db {
     pub fn new() -> Self {
         Db {
             dict: Dict::new(),
+            watched: HashMap::new(),
+            cas_dirty: HashSet::new(),
+            blocking: HashMap::new(),
+            ready: Vec::new(),
+            ready_set: HashSet::new(),
+            soft_touched: Vec::new(),
             expires: Dict::new(),
             now: 0,
             lru_clock: 0,
@@ -232,8 +265,158 @@ impl Db {
         self.live(key).map(|e| &e.value)
     }
 
+    /// Mutable access: the key counts as modified (WATCH, blocked clients) if the running command
+    /// ends up changing data (`end_command`).
     pub fn lookup_write(&mut self, key: &[u8]) -> Option<&mut Value> {
+        if self.is_observed(key) {
+            self.soft_touched.push(Bytes::copy_from_slice(key));
+        }
         self.live(key).map(|e| &mut e.value)
+    }
+
+    // ---- change notification: WATCH and blocked clients ----
+
+    /// Someone watches the key or is blocked on it.
+    fn is_observed(&self, key: &[u8]) -> bool {
+        (!self.watched.is_empty() && self.watched.contains_key(key))
+            || (!self.blocking.is_empty() && self.blocking.contains_key(key))
+    }
+
+    /// The key changed (Redis `signalModifiedKey`): flag its watchers and, if clients are
+    /// blocked on it, queue it for the event loop. Called by every mutating path, after the
+    /// change, including expiry and eviction.
+    pub fn touch(&mut self, key: &[u8]) {
+        if !self.watched.is_empty()
+            && let Some(ws) = self.watched.get_mut(key)
+        {
+            let gone = self.dict.peek(key).is_none();
+            for w in ws {
+                if w.expired && gone {
+                    // A key that was already expired at WATCH time got deleted: no change.
+                    w.expired = false;
+                } else {
+                    self.cas_dirty.insert(w.client);
+                }
+            }
+        }
+        if !self.blocking.is_empty()
+            && self.blocking.contains_key(key)
+            && !self.ready_set.contains(key)
+        {
+            let k = Bytes::copy_from_slice(key);
+            self.ready_set.insert(k.clone());
+            self.ready.push(k);
+        }
+    }
+
+    /// End of a command: keys opened for writing are touched only if the command changed data.
+    pub fn end_command(&mut self, changed: bool) {
+        if self.soft_touched.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.soft_touched);
+        if changed {
+            for k in &keys {
+                self.touch(k);
+            }
+        }
+    }
+
+    /// WATCH `key` for `client` (the caller makes sure it is not watched twice).
+    pub fn watch(&mut self, key: &Bytes, client: usize) {
+        let expired = self.dict.peek(key).is_some_and(|e| self.is_expired(e));
+        self.watched
+            .entry(key.clone())
+            .or_default()
+            .push(Watcher { client, expired });
+    }
+
+    /// Drop `client`'s watch on `key` and its dirty flag in this database.
+    pub fn unwatch(&mut self, key: &[u8], client: usize) {
+        if let Some(ws) = self.watched.get_mut(key) {
+            ws.retain(|w| w.client != client);
+            if ws.is_empty() {
+                self.watched.remove(key);
+            }
+        }
+        self.cas_dirty.remove(&client);
+    }
+
+    /// EXEC must fail: a watched key changed, or it expired after WATCH.
+    pub fn watch_failed(&self, key: &[u8], client: usize) -> bool {
+        if self.cas_dirty.contains(&client) {
+            return true;
+        }
+        let was_expired = self
+            .watched
+            .get(key)
+            .and_then(|ws| ws.iter().find(|w| w.client == client))
+            .is_none_or(|w| w.expired);
+        !was_expired && self.dict.peek(key).is_some_and(|e| self.is_expired(e))
+    }
+
+    /// Queue `client` behind the clients already blocked on `key`.
+    pub fn block_on(&mut self, key: &Bytes, client: usize) {
+        let q = self.blocking.entry(key.clone()).or_default();
+        if !q.contains(&client) {
+            q.push_back(client);
+        }
+    }
+
+    pub fn unblock(&mut self, key: &[u8], client: usize) {
+        if let Some(q) = self.blocking.get_mut(key) {
+            q.retain(|&c| c != client);
+            if q.is_empty() {
+                self.blocking.remove(key);
+            }
+        }
+    }
+
+    /// Clients blocked on `key`, in blocking order.
+    pub fn waiters(&self, key: &[u8]) -> Vec<usize> {
+        self.blocking
+            .get(key)
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Keys touched while clients were blocked on them (cleared).
+    pub fn take_ready(&mut self) -> Vec<Bytes> {
+        if self.ready.is_empty() {
+            return Vec::new();
+        }
+        self.ready_set.clear();
+        std::mem::take(&mut self.ready)
+    }
+
+    /// The key holds a live, non-empty value a client blocked with `kind` can consume.
+    pub fn can_serve(&self, key: &[u8], kind: BlockKind) -> bool {
+        self.dict.peek(key).is_some_and(|e| {
+            !self.is_expired(e)
+                && !e.value.is_empty_collection()
+                && matches!(
+                    (&e.value, kind),
+                    (Value::List(_), BlockKind::List) | (Value::ZSet(_), BlockKind::ZSet)
+                )
+        })
+    }
+
+    /// Touch every watched key that exists (FLUSHDB / FLUSHALL), after the table was emptied.
+    fn touch_flushed(&mut self, existed: Vec<Bytes>) {
+        for k in existed {
+            self.touch(&k);
+        }
+    }
+
+    fn watched_existing(&self) -> Vec<Bytes> {
+        if self.watched.is_empty() {
+            return Vec::new();
+        }
+        self.watched
+            .keys()
+            .filter(|k| self.dict.peek(*k).is_some())
+            .cloned()
+            .collect()
     }
 
     /// Read access to a collection of type `T`: `Ok(None)` if the key is absent.
@@ -314,6 +497,7 @@ impl Db {
         } else {
             self.set(key, value);
         }
+        self.touch(key);
     }
 
     /// Expiry of a live key: `None` = no such key, `Some(None)` = no TTL.
@@ -336,6 +520,7 @@ impl Db {
             }
             _ => {}
         }
+        self.touch(key);
         true
     }
 
@@ -344,6 +529,7 @@ impl Db {
         if e.expire_at.is_some() {
             self.expires.remove(key);
         }
+        self.touch(key);
         Some(e.value)
     }
 
@@ -366,9 +552,11 @@ impl Db {
     }
 
     pub fn clear(&mut self) -> usize {
+        let watched = self.watched_existing();
         let n = self.dict.len();
         self.dict.clear();
         self.expires.clear();
+        self.touch_flushed(watched);
         n
     }
 
@@ -380,9 +568,11 @@ impl Db {
         }
         let n = self.dict.len();
         if n > 0 {
+            let watched = self.watched_existing();
             let dict = std::mem::take(&mut self.dict);
             let expires = std::mem::take(&mut self.expires);
             bg::submit_global(Task::Drop(Box::new((dict, expires))));
+            self.touch_flushed(watched);
         }
         n
     }

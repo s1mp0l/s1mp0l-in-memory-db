@@ -749,7 +749,13 @@ fn ttl_commands() {
     assert_eq!(c.cmd(&["expire", "k", "50", "NX"]), int(0));
     assert_eq!(c.cmd(&["expire", "k", "50", "GT"]), int(0));
     assert_eq!(c.cmd(&["expire", "k", "50", "LT"]), int(1));
-    assert_eq!(c.cmd(&["expire", "k", "50", "XX", "GT"]), int(0));
+    // GT/LT compare absolute ms expire times (as Redis does), and each command computes
+    // `now + 50 s` at its own loop time: a second `EXPIRE k 50 GT` one ms later is a larger
+    // deadline and succeeds. Use values that differ by more than the time between commands.
+    assert_eq!(c.cmd(&["expire", "k", "40", "XX", "GT"]), int(0));
+    assert_eq!(c.cmd(&["expire", "k", "60", "XX", "LT"]), int(0));
+    assert_eq!(c.cmd(&["expire", "k", "60", "XX", "GT"]), int(1));
+    assert_eq!(c.cmd(&["ttl", "k"]), int(60));
     assert_eq!(
         c.cmd(&["expire", "k", "50", "NX", "XX"]),
         err("ERR NX and XX, GT or LT options at the same time are not compatible")

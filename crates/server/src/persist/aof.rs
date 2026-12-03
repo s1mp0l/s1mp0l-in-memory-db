@@ -4,7 +4,7 @@
 use super::bg::{self, Task};
 use super::snapshot::atomic_write;
 use crate::clock::Clock;
-use crate::cmd::{ClientState, CommandTable, format_score, run_command};
+use crate::cmd::{ClientState, CommandTable, PubSub, format_score, run_command};
 use crate::db::{Db, SetRepr, Value};
 use bytes::{Bytes, BytesMut};
 use resp::Parser;
@@ -318,7 +318,16 @@ pub fn load(
     let io_err = |e: io::Error| format!("cannot read {}: {e}", path.display());
     let mut parser = Parser::new();
     let mut buf = BytesMut::new();
-    let mut client = ClientState::default();
+    // A client without a socket: never blocks, never subscribed by anyone.
+    let mut client = ClientState {
+        id: usize::MAX,
+        deny_blocking: true,
+        ..Default::default()
+    };
+    let mut pubsub = PubSub::default();
+    // Offset of the MULTI of a transaction still open: a file cut inside MULTI ... EXEC is
+    // truncated back to it so the transaction is applied entirely or not at all.
+    let mut multi_start = 0u64;
     let mut out = BytesMut::new();
     let mut chunk = vec![0u8; LOAD_CHUNK];
     let mut total_read = 0u64;
@@ -338,13 +347,17 @@ pub fn load(
         loop {
             match parser.parse(&mut buf) {
                 Ok(Some(argv)) => {
+                    let start = valid;
                     valid = total_read - buf.len() as u64;
+                    if client.multi.is_none() && argv[0].eq_ignore_ascii_case(b"MULTI") {
+                        multi_start = start;
+                    }
                     stats.commands += 1;
                     if stats.commands % 4096 == 0 {
                         set_now(dbs, clock);
                     }
                     out.clear();
-                    run_command(table, dbs, &mut client, &mut out, &argv);
+                    run_command(table, dbs, &mut pubsub, &mut client, &mut out, &argv, false);
                     if out.first() == Some(&b'-') {
                         return Err(format!(
                             "{}: corrupted append-only file: command #{} ({}) ending at byte {} failed: {}. Fix or remove the file (redis-check-aof style repair is not implemented).",
@@ -365,6 +378,10 @@ pub fn load(
                 }
             }
         }
+    }
+    if client.multi.is_some() {
+        // The queued commands were never run: drop them together with their MULTI.
+        valid = multi_start;
     }
     if valid < total_read {
         stats.truncated = total_read - valid;

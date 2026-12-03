@@ -1,0 +1,13 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A small load generator for the server (redis-benchmark is not available on the test VM).
+[[bin]]
+name = "loadgen"
+path = "src/main.rs"
+
+[dependencies]
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

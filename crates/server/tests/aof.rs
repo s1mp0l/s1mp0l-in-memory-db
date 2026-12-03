@@ -86,8 +86,20 @@ impl Dir {
         std::fs::create_dir_all(&p).unwrap();
         Dir(p)
     }
+    /// The AOF of a single-shard server; with `--threads N` the first of the N shard files.
     fn aof(&self) -> PathBuf {
-        self.0.join("appendonly.aof")
+        self.aofs().swap_remove(0)
+    }
+    /// Every shard's AOF file (`appendonly.aof`, or `appendonly.aof.<i>-of-<n>`).
+    fn aofs(&self) -> Vec<PathBuf> {
+        common::aof_paths(&self.0)
+    }
+    /// All AOF files concatenated.
+    fn read_all(&self) -> Vec<u8> {
+        self.aofs()
+            .iter()
+            .flat_map(|p| std::fs::read(p).unwrap())
+            .collect()
     }
     fn args(&self, fsync: &str) -> Vec<String> {
         vec![
@@ -228,19 +240,19 @@ fn torn_tail_is_truncated() {
         c.ok(&["set", "a", "1"]);
         c.ok(&["set", "b", "2"]);
     }
-    let good_len = std::fs::metadata(dir.aof()).unwrap().len();
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.aof())
-        .unwrap();
-    f.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\nhel")
-        .unwrap();
-    drop(f);
+    // Every shard file gets a torn tail (one file with a single shard).
+    let lens = |d: &Dir| -> Vec<u64> { d.aofs().iter().map(|p| size(p)).collect() };
+    let good_lens = lens(&dir);
+    for p in dir.aofs() {
+        let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+        f.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\nhel")
+            .unwrap();
+    }
     let srv = dir.start("always");
     let mut c = Client::connect(&srv);
     assert_eq!(c.cmd(&["get", "b"]), R::Bulk(Some(b"2".to_vec())));
     assert_eq!(c.cmd(&["get", "c"]), R::Bulk(None));
-    assert_eq!(std::fs::metadata(dir.aof()).unwrap().len(), good_len);
+    assert_eq!(lens(&dir), good_lens);
     c.ok(&["set", "c", "3"]);
     drop(c);
     drop(srv);
@@ -260,6 +272,7 @@ fn corruption_in_the_middle_stops_startup() {
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_server"))
         .args(["--port", "0"])
+        .args(["--threads", &common::threads().to_string()])
         .args(dir.args("no"))
         .stdout(Stdio::null())
         .output()
@@ -290,10 +303,11 @@ fn bgrewriteaof_shrinks_and_preserves_state() {
         c.ok(&["incr", "counter"]);
     }
     let before = dump(&mut c);
-    let big = size(&dir.aof());
+    let total = |d: &Dir| -> u64 { d.aofs().iter().map(|p| size(p)).sum() };
+    let big = total(&dir);
     assert!(matches!(c.cmd(&["bgrewriteaof"]), R::Simple(_)));
     assert_eq!(c.cmd(&["ping"]), R::Simple("PONG".into()));
-    let small = size(&dir.aof());
+    let small = total(&dir);
     assert!(small < big / 2, "{small} !< {big}/2");
     assert_eq!(dump(&mut c), before);
     // Writes after the rewrite go to the new file.
@@ -361,7 +375,7 @@ fn expiry_is_logged_as_del() {
         assert_eq!(c.cmd(&["get", "lazy"]), R::Bulk(None));
         assert_eq!(c.cmd(&["dbsize"]), R::Int(1));
     }
-    let log = std::fs::read(dir.aof()).unwrap();
+    let log = dir.read_all();
     assert!(log.windows(3).any(|w| w == b"DEL"));
     assert!(log.windows(4).any(|w| w == b"PXAT"));
     let srv = dir.start("always");
@@ -376,11 +390,14 @@ fn appendonly_off_writes_nothing() {
     let srv = common::TestServer::start_with(&["--dir".into(), dir.0.to_str().unwrap().into()]);
     let mut c = Client::connect(&srv);
     c.ok(&["set", "a", "1"]);
-    assert!(!dir.aof().exists());
+    assert!(dir.aofs().iter().all(|p| !p.exists()));
 }
 
 #[test]
 fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
+    if common::skip_multi_shard("the transaction spans shards (needs the EXEC barrier)") {
+        return;
+    }
     let dir = Dir::new("multi");
     {
         let srv = dir.start("always");

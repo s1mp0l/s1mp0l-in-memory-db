@@ -116,6 +116,7 @@ fn custom_dbfilename_and_corrupt_file_fails_startup() {
 
     let out = Command::new(env!("CARGO_BIN_EXE_server"))
         .args(["--port", "0"])
+        .args(["--threads", &common::threads().to_string()])
         .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

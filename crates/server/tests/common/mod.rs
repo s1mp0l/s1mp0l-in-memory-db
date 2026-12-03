@@ -15,6 +15,38 @@ pub struct TestServer {
     pub port: u16,
 }
 
+/// Shard threads of the servers started by the tests: `RUDIS_TEST_THREADS` (default 1). The
+/// suite is run with 1 and with 4.
+pub fn threads() -> usize {
+    std::env::var("RUDIS_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+}
+
+/// AOF files of a server started by the tests in `dir`: `appendonly.aof` with one shard, else
+/// one `appendonly.aof.<i>-of-<n>` per shard.
+#[allow(dead_code)] // only the AOF tests use it
+pub fn aof_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let n = threads();
+    if n == 1 {
+        return vec![dir.join("appendonly.aof")];
+    }
+    (0..n)
+        .map(|i| dir.join(format!("appendonly.aof.{i}-of-{n}")))
+        .collect()
+}
+
+/// Tests of features not available with several shards yet (stage 9 part 2) return early.
+#[allow(dead_code)] // not every test binary has such tests
+pub fn skip_multi_shard(why: &str) -> bool {
+    let n = threads();
+    if n > 1 {
+        eprintln!("skipped with RUDIS_TEST_THREADS={n}: {why}");
+    }
+    n > 1
+}
+
 fn free_port() -> u16 {
     loop {
         let port = TcpListener::bind("127.0.0.1:0")
@@ -48,6 +80,7 @@ impl TestServer {
         let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
             .args(["--port", &port.to_string()])
+            .args(["--threads", &threads().to_string()])
             .args(extra)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

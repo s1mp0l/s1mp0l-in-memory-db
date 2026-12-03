@@ -165,3 +165,41 @@ How it works and where it differs from Redis:
   buffers. A subscriber whose output buffer exceeds 32 MB is disconnected (Redis' pubsub hard limit; there is
   no soft limit/time window). `PUBSUB CHANNELS` order is hash order.
 - Connection ids are slab indices (reused after a disconnect); there is no `CLIENT ID`.
+
+## Stage 9 (part 1): thread-per-core
+
+`--threads N` (default 1) starts N threads, each with a single-threaded Tokio runtime, its own `Shard`
+(`crates/server/src/shard.rs`) and its own listening socket on the shared port (`SO_REUSEPORT`; a plain probe
+bind first keeps "port already in use" an error). A key belongs to shard `xxh3(key) % N`. The integration
+tests run with `RUDIS_TEST_THREADS=1` (default) and `=4`. With `--threads 1` every command runs on the one
+shard exactly as in stage 8. With N > 1:
+
+- **Routing** (`net/router.rs`): a command whose keys all belong to one shard runs there as a whole, with the
+  client state moved along (no channel when it is the connection's own thread). Replies keep their order: the
+  connection awaits each command before the next one.
+- **Split commands**: `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per
+  shard, sent in parallel and merged in argument order. `MSET` is not atomic across shards.
+- **Other multi-key commands across shards** (`RENAME`, `COPY` (also with `DB`), `SMOVE`, `LMOVE`, `RPOPLPUSH`,
+  `SINTERSTORE`, `ZUNIONSTORE`, `SUNION`, `MSETNX`, `LMPOP`, ...): the keys are copied from their shards, the
+  command runs on a scratch keyspace, and changed keys are written back (logged to each shard's AOF as `DEL` +
+  rewrite form). **Not atomic**; concurrent writers can interleave.
+- **Server-wide commands** run on every shard and are merged: `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`,
+  `RANDOMKEY` (random start shard, so not uniform by key count), `INFO`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`,
+  `PUBSUB CHANNELS|NUMSUB|NUMPAT`. `SCAN` cursors are `inner * N + shard` (a finished shard hands over to the
+  next within the same call while `COUNT` is not reached). `SELECT` is per connection and travels with the
+  client state. `CONFIG SET` changes process-wide atomics, so it applies to every shard at once.
+- **Not supported yet (part 2)**: `MULTI`/`EXEC` whose queued or watched keys span shards, or that queue a
+  server-wide command, aborts with `CROSSSLOT EXECABORT ...` (single-shard transactions, including `WATCH`, work
+  and are atomic). Blocking commands whose keys span shards (`BLPOP a b`, `BLMOVE src dst`, `BLMPOP`, `BZPOP*`)
+  reply `CROSSSLOT`. Pub/sub works across threads (per-thread subscription tables, `PUBLISH` fans out), but
+  `SUBSCRIBE` inside a transaction on another shard would not deliver.
+- **Memory**: the counting allocator is process-wide, so `maxmemory` is enforced on the process total: each
+  shard evicts its own keys while the total is above the limit (with uniform hashing each shard settles near
+  `maxmemory / N`). When a shard cannot free anything for a DENYOOM command, the router asks the other shards
+  to evict before replying OOM.
+- **AOF**: one file per shard, `appendonly.aof` with N = 1, `appendonly.aof.<i>-of-<N>` otherwise; startup
+  refuses files written with another N (no resharding). `SAVE` writes one snapshot file assembled from
+  per-shard parts (each shard serialized at its own instant); loading routes records by key, so a snapshot
+  loads with any N. `BGREWRITEAOF` rewrites every shard's file (synchronously on each shard) before replying.
+- `INFO` has `threads:` and `shard_queue_lengths:` (jobs waiting in each shard's unbounded channel).
+- Client ids are a process-wide counter (no longer slab indices).

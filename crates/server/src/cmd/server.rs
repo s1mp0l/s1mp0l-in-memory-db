@@ -3,6 +3,8 @@
 use super::{COMMANDS, Ctx, ERR_NOT_INT, wrong_args};
 use crate::db::NUM_DBS;
 use crate::glob::glob_match;
+use crate::persist::bg;
+use crate::{config, evict, mem};
 use bytes::Bytes;
 use resp::RespWrite;
 
@@ -58,7 +60,6 @@ const CONFIG: &[(&str, &str)] = &[
     ("databases", "16"),
     ("hz", "10"),
     ("maxclients", "10000"),
-    ("maxmemory", "0"),
     ("proto-max-bulk-len", "536870912"),
     ("save", ""),
     ("timeout", "0"),
@@ -70,12 +71,20 @@ pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
         if argv.len() < 3 {
             return wrong_args(ctx.out, "config|get");
         }
-        let mut found: Vec<(&str, &str)> = Vec::new();
+        let mut found: Vec<(&str, String)> = Vec::new();
+        let dynamic = config::NAMES
+            .iter()
+            .map(|&k| (k, config::get(k).expect("listed")));
+        let all: Vec<(&str, String)> = CONFIG
+            .iter()
+            .map(|&(k, v)| (k, v.to_string()))
+            .chain(dynamic)
+            .collect();
         for pat in &argv[2..] {
             let pat = pat.to_ascii_lowercase();
-            for &(k, v) in CONFIG {
-                if glob_match(&pat, k.as_bytes()) && !found.iter().any(|(fk, _)| *fk == k) {
-                    found.push((k, v));
+            for (k, v) in &all {
+                if glob_match(&pat, k.as_bytes()) && !found.iter().any(|(fk, _)| fk == k) {
+                    found.push((k, v.clone()));
                 }
             }
         }
@@ -88,7 +97,18 @@ pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
         if argv.len() < 4 || !argv.len().is_multiple_of(2) {
             return wrong_args(ctx.out, "config|set");
         }
-        // Stub: accepted and ignored.
+        // Parameters from `config::NAMES` take effect; the others are accepted and ignored.
+        for pair in argv[2..].chunks(2) {
+            let name = String::from_utf8_lossy(&pair[0]).to_ascii_lowercase();
+            let value = String::from_utf8_lossy(&pair[1]);
+            if let Err(e) = config::set(&name, &value) {
+                return ctx.out.error(&format!(
+                    "ERR CONFIG SET failed (possibly related to argument '{}') - {}",
+                    name.replace(['\r', '\n'], " "),
+                    e.replace(['\r', '\n'], " ")
+                ));
+            }
+        }
         ctx.out.simple("OK");
     } else {
         unknown_sub(ctx, argv, "config");
@@ -99,6 +119,20 @@ pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
     let mut s = String::new();
     s.push_str("# Server\r\nredis_version:7.2.0\r\nredis_mode:standalone\r\narch_bits:64\r\n");
     s.push_str(&format!("process_id:{}\r\n\r\n", std::process::id()));
+    let used = mem::used_memory() as u64;
+    let max = config::maxmemory();
+    s.push_str(&format!(
+        "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nlazyfree_pending_objects:{}\r\n\r\n",
+        mem::human(used),
+        mem::human(max),
+        config::policy().name(),
+        bg::pending_frees(),
+    ));
+    s.push_str(&format!(
+        "# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\n\r\n",
+        evict::evicted_keys(),
+        bg::lazyfreed_objects(),
+    ));
     s.push_str("# Keyspace\r\n");
     let n = ctx.db.len();
     if n > 0 {

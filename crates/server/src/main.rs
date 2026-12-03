@@ -1,9 +1,15 @@
 mod clock;
 mod cmd;
+mod config;
 mod db;
+mod evict;
 mod glob;
+mod mem;
 mod net;
 mod persist;
+
+#[global_allocator]
+static ALLOC: mem::CountingAlloc = mem::CountingAlloc;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -60,6 +66,10 @@ fn main() -> std::io::Result<()> {
     let port = parse_port();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = net::event_loop::bind(addr)?;
+    config::from_args(arg_value).unwrap_or_else(|e| {
+        eprintln!("rudis: FATAL: {e}");
+        std::process::exit(1);
+    });
     let snap = snapshot_config();
     std::fs::create_dir_all(&snap.dir)?;
     persist::snapshot::set_config(snap.clone());

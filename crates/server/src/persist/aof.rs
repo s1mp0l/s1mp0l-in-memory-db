@@ -1,7 +1,7 @@
 //! Append-only file: every data-changing command is appended in RESP form; at startup the
 //! file is replayed through the normal command dispatch; BGREWRITEAOF compacts it.
 
-use super::bg::{Bg, Task};
+use super::bg::{self, Task};
 use super::snapshot::atomic_write;
 use crate::clock::Clock;
 use crate::cmd::{ClientState, CommandTable, format_score, run_command};
@@ -106,7 +106,6 @@ pub struct Aof {
     cur_db: Option<usize>,
     unsynced: bool,
     last_sync: Instant,
-    bg: Bg,
 }
 
 pub struct RewriteStats {
@@ -136,7 +135,6 @@ impl Aof {
             cur_db: None,
             unsynced: false,
             last_sync: Instant::now(),
-            bg: Bg::spawn(),
         })
     }
 
@@ -179,7 +177,7 @@ impl Aof {
         if self.unsynced && self.last_sync.elapsed() >= FSYNC_PERIOD {
             self.unsynced = false;
             self.last_sync = Instant::now();
-            self.bg.submit(Task::Fsync(Arc::clone(&self.file)));
+            bg::submit_global(Task::Fsync(Arc::clone(&self.file)));
         }
     }
 
@@ -222,6 +220,16 @@ impl Aof {
             bytes,
             elapsed: start.elapsed(),
         })
+    }
+}
+
+impl Drop for Aof {
+    /// Shutdown: write what is queued and fsync (the background worker is not joined).
+    fn drop(&mut self) {
+        self.flush();
+        if self.cfg.fsync != FsyncPolicy::No {
+            let _ = self.file.sync_data();
+        }
     }
 }
 

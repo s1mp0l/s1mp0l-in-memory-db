@@ -1,19 +1,35 @@
 //! Generic keyspace commands.
 
 use super::{Ctx, ERR_NO_KEY, ERR_SYNTAX, Effect};
+use crate::config;
+use crate::db::free_value;
 use crate::glob::glob_match;
 use bytes::Bytes;
 use resp::RespWrite;
 
-pub fn del(ctx: &mut Ctx, argv: &[Bytes]) {
+/// DEL and UNLINK. `always_lazy`: every value goes to the background thread (UNLINK);
+/// otherwise only big collections do, and only with `lazyfree-lazy-user-del yes`.
+fn del_generic(ctx: &mut Ctx, argv: &[Bytes], always_lazy: bool) {
+    let lazy = always_lazy || config::lazy_user_del();
     let mut n = 0;
     for k in &argv[1..] {
-        if ctx.db.remove(k).is_some() {
+        if let Some(v) = ctx.db.remove_live(k) {
             n += 1;
+            if lazy {
+                free_value(v, always_lazy);
+            }
         }
     }
     ctx.dirty += n;
     ctx.out.int(n as i64);
+}
+
+pub fn del(ctx: &mut Ctx, argv: &[Bytes]) {
+    del_generic(ctx, argv, false)
+}
+
+pub fn unlink(ctx: &mut Ctx, argv: &[Bytes]) {
+    del_generic(ctx, argv, true)
 }
 
 pub fn exists(ctx: &mut Ctx, argv: &[Bytes]) {
@@ -78,31 +94,33 @@ pub fn dbsize(ctx: &mut Ctx, _argv: &[Bytes]) {
     ctx.out.int(ctx.db.len() as i64);
 }
 
-/// Optional ASYNC|SYNC argument.
-fn flush_mode_ok(argv: &[Bytes]) -> bool {
+/// Optional ASYNC|SYNC argument: `Some(lazy)`, `None` on a syntax error. Without an argument
+/// the flush is synchronous (Redis `lazyfree-lazy-user-flush no`).
+fn flush_mode(argv: &[Bytes]) -> Option<bool> {
     match argv.len() {
-        1 => true,
-        2 => argv[1].eq_ignore_ascii_case(b"ASYNC") || argv[1].eq_ignore_ascii_case(b"SYNC"),
-        _ => false,
+        1 => Some(false),
+        2 if argv[1].eq_ignore_ascii_case(b"ASYNC") => Some(true),
+        2 if argv[1].eq_ignore_ascii_case(b"SYNC") => Some(false),
+        _ => None,
     }
 }
 
 pub fn flushdb(ctx: &mut Ctx, argv: &[Bytes]) {
-    if !flush_mode_ok(argv) {
+    let Some(lazy) = flush_mode(argv) else {
         return ctx.out.error(ERR_SYNTAX);
-    }
+    };
     // Always logged, even when this database is empty.
-    ctx.dirty += ctx.db.clear().max(1) as u64;
+    ctx.dirty += ctx.db.flush(lazy).max(1) as u64;
     ctx.out.simple("OK");
 }
 
 pub fn flushall(ctx: &mut Ctx, argv: &[Bytes]) {
-    if !flush_mode_ok(argv) {
+    let Some(lazy) = flush_mode(argv) else {
         return ctx.out.error(ERR_SYNTAX);
-    }
-    ctx.dirty += ctx.db.clear().max(1) as u64;
+    };
+    ctx.dirty += ctx.db.flush(lazy).max(1) as u64;
     // The other databases are not reachable from here; the event loop applies this.
-    ctx.effects.push(Effect::FlushAll);
+    ctx.effects.push(Effect::FlushAll { lazy });
     ctx.out.simple("OK");
 }
 

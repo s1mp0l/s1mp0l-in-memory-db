@@ -394,7 +394,15 @@ pub fn deserialize_entry(r: &mut impl Read) -> io::Result<Option<Record>> {
         }
         t => return Err(bad(format!("unknown type tag {t}"))),
     };
-    Ok(Some((db, key, Entry { value, expire_at })))
+    Ok(Some((
+        db,
+        key,
+        Entry {
+            value,
+            expire_at,
+            lru: 0,
+        },
+    )))
 }
 
 /// Read a whole snapshot, calling `f` for each record; verifies the CRC and that the file

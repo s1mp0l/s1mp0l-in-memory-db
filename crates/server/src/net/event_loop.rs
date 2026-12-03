@@ -1,7 +1,10 @@
 use super::conn::Conn;
 use crate::clock::{Clock, SystemClock};
-use crate::cmd::{CommandTable, Effect, run_command};
+use crate::cmd::{CmdFlags, CommandTable, Effect, Outcome, run_command};
+use crate::config;
 use crate::db::{Db, NUM_DBS};
+use crate::evict::{self, Evictor};
+use crate::mem;
 use crate::persist::aof::{self, Aof, AofConfig};
 use bytes::{Buf, BytesMut};
 use mio::net::TcpListener;
@@ -48,6 +51,29 @@ pub struct EventLoop {
     to_close: Vec<usize>,
     aof: Option<Aof>,
     want_rewrite: bool,
+    evictor: Evictor,
+}
+
+/// Evict keys while memory is above `maxmemory`. False: a DENYOOM command must get OOM.
+fn evict_to_limit(ev: &mut Evictor, dbs: &mut [Db]) -> bool {
+    let limit = config::maxmemory();
+    limit == 0
+        || ev.perform(
+            dbs,
+            limit,
+            config::policy(),
+            config::samples(),
+            mem::used_memory,
+        )
+}
+
+/// Append `DEL` for every key the server deleted by itself (expiry, eviction).
+fn log_deletes(aof: &mut Aof, dbs: &mut [Db]) {
+    for (i, db) in dbs.iter_mut().enumerate() {
+        for k in db.del_log.drain(..) {
+            aof.feed(i, &[&b"DEL"[..], &k]);
+        }
+    }
 }
 
 pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -72,11 +98,14 @@ impl EventLoop {
         let poll = Poll::new()?;
         poll.registry()
             .register(&mut listener, LISTENER, Interest::READABLE)?;
+        let mut dbs: Vec<Db> = (0..NUM_DBS).map(|_| Db::new()).collect();
+        let lru = evict::lru_clock_now(clock.now_ms());
+        dbs.iter_mut().for_each(|d| d.set_lru_clock(lru));
         Ok(EventLoop {
             poll,
             listener,
             conns: Slab::new(),
-            dbs: (0..NUM_DBS).map(|_| Db::new()).collect(),
+            dbs,
             table: CommandTable::new(),
             clock,
             last_cron: Instant::now(),
@@ -85,6 +114,7 @@ impl EventLoop {
             to_close: Vec::new(),
             aof: None,
             want_rewrite: false,
+            evictor: Evictor::new(),
         })
     }
 
@@ -101,18 +131,14 @@ impl EventLoop {
     /// Start appending to the AOF.
     pub fn enable_aof(&mut self, cfg: AofConfig) -> io::Result<()> {
         self.aof = Some(Aof::open(cfg)?);
-        self.dbs.iter_mut().for_each(|d| d.log_expired = true);
+        self.dbs.iter_mut().for_each(|d| d.log_deletes = true);
         Ok(())
     }
 
-    /// Turn keys deleted by expiry into `DEL` records.
-    fn log_expired(&mut self) {
+    /// Turn keys deleted by the server (expiry, eviction) into `DEL` records.
+    fn log_deletes(&mut self) {
         let Some(aof) = &mut self.aof else { return };
-        for (i, db) in self.dbs.iter_mut().enumerate() {
-            for k in db.expired_log.drain(..) {
-                aof.feed(i, &[&b"DEL"[..], &k]);
-            }
-        }
+        log_deletes(aof, &mut self.dbs);
     }
 
     /// Write the AOF buffer out; replies must not be sent before this returns.
@@ -211,6 +237,8 @@ impl EventLoop {
     fn cron(&mut self) {
         self.last_cron = Instant::now();
         self.refresh_time();
+        let lru = evict::lru_clock_now(self.clock.now_ms());
+        self.dbs.iter_mut().for_each(|d| d.set_lru_clock(lru));
         let start = Instant::now();
         for db in &mut self.dbs {
             let left = REHASH_BUDGET.saturating_sub(start.elapsed());
@@ -226,7 +254,9 @@ impl EventLoop {
             }
             db.active_expire(deadline);
         }
-        self.log_expired();
+        // Keep evicting between commands too (a time-limited call can leave memory above).
+        evict_to_limit(&mut self.evictor, &mut self.dbs);
+        self.log_deletes();
         self.flush_aof();
         if let Some(aof) = &mut self.aof {
             aof.tick();
@@ -323,15 +353,22 @@ impl EventLoop {
             match c.parser.parse(&mut c.inbuf) {
                 Ok(Some(argv)) => {
                     n_cmds += 1;
-                    let (outcome, effects) =
-                        run_command(&self.table, &mut self.dbs, &mut c.state, &mut c.out, &argv);
+                    // maxmemory: evict first; if that fails, refuse commands that may grow memory.
+                    let refused = !evict_to_limit(&mut self.evictor, &mut self.dbs)
+                        && argv
+                            .first()
+                            .and_then(|n| self.table.lookup(n))
+                            .is_some_and(|s| s.flags.contains(CmdFlags::DENYOOM));
+                    let (outcome, effects) = if refused {
+                        c.out.error(evict::ERR_OOM);
+                        (Outcome::none(), Vec::new())
+                    } else {
+                        run_command(&self.table, &mut self.dbs, &mut c.state, &mut c.out, &argv)
+                    };
                     if let Some(aof) = &mut self.aof {
-                        // Lazily expired keys were deleted before the command's own change.
-                        for (i, db) in self.dbs.iter_mut().enumerate() {
-                            for k in db.expired_log.drain(..) {
-                                aof.feed(i, &[&b"DEL"[..], &k]);
-                            }
-                        }
+                        // Evicted and lazily expired keys were deleted before the command's own
+                        // change.
+                        log_deletes(aof, &mut self.dbs);
                         if outcome.is_logged_write() {
                             match &outcome.rewrite {
                                 Some(cmds) => cmds.iter().for_each(|cmd| aof.feed(c.state.db, cmd)),
@@ -342,7 +379,7 @@ impl EventLoop {
                     for e in effects {
                         match e {
                             Effect::RewriteAof => self.want_rewrite = true,
-                            Effect::FlushAll => {}
+                            Effect::FlushAll { .. } => {}
                         }
                     }
                     if c.state.close {

@@ -1,16 +1,17 @@
 //! Background worker thread: tasks arrive through a channel and run off the event loop.
-//! It fsyncs the AOF (`appendfsync everysec`); later it will also free big values.
+//! It fsyncs the AOF (`appendfsync everysec`) and frees big values (lazy free: UNLINK, DEL of
+//! big collections, FLUSHALL ASYNC). One process-wide instance (`submit_global`) serves both.
 
 use std::fs::File;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 pub enum Task {
     /// `fsync` the append-only file.
     Fsync(Arc<File>),
     /// Drop a value on the worker thread (lazy free).
-    #[allow(dead_code)] // used by the lazy-free stage
     Drop(Box<dyn Send>),
 }
 
@@ -33,7 +34,11 @@ impl Bg {
                                 eprintln!("rudis: background fsync failed: {e}");
                             }
                         }
-                        Task::Drop(v) => drop(v),
+                        Task::Drop(v) => {
+                            drop(v);
+                            PENDING_FREES.fetch_sub(1, Ordering::Relaxed);
+                            LAZYFREED.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             })
@@ -45,10 +50,38 @@ impl Bg {
     }
 
     pub fn submit(&self, task: Task) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(task);
+        if matches!(task, Task::Drop(_)) {
+            PENDING_FREES.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(tx) = &self.tx
+            && let Err(e) = tx.send(task)
+            && matches!(e.0, Task::Drop(_))
+        {
+            PENDING_FREES.fetch_sub(1, Ordering::Relaxed);
         }
     }
+}
+
+/// `Task::Drop` jobs queued but not finished yet (INFO `lazyfree_pending_objects`).
+static PENDING_FREES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn pending_frees() -> usize {
+    PENDING_FREES.load(Ordering::Relaxed)
+}
+
+static LAZYFREED: AtomicUsize = AtomicUsize::new(0);
+
+/// `Task::Drop` jobs completed (INFO `lazyfreed_objects`).
+pub fn lazyfreed_objects() -> usize {
+    LAZYFREED.load(Ordering::Relaxed)
+}
+
+/// Queue a task on the process-wide worker (started on first use, never joined: whatever is
+/// still queued at exit is either a free, which the OS does anyway, or an fsync already
+/// covered by the final sync in `Aof::drop`).
+pub fn submit_global(task: Task) {
+    static GLOBAL: OnceLock<Bg> = OnceLock::new();
+    GLOBAL.get_or_init(Bg::spawn).submit(task);
 }
 
 impl Drop for Bg {

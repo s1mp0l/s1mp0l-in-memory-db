@@ -48,8 +48,8 @@ pub struct ClientState {
 /// Side effects a handler asks the event loop to apply after it returns.
 #[derive(Debug)]
 pub enum Effect {
-    /// Empty every database (FLUSHALL).
-    FlushAll,
+    /// Empty every database (FLUSHALL); `lazy`: hand the tables to the background thread.
+    FlushAll { lazy: bool },
     /// BGREWRITEAOF: compact the append-only file.
     RewriteAof,
 }
@@ -101,7 +101,6 @@ pub struct CommandSpec {
     pub name: &'static str,
     /// 2 = exactly 2 including the command name; -3 = at least 3.
     pub arity: i16,
-    #[allow(dead_code)] // used by MULTI / OOM / ACL checks (later stages)
     pub flags: CmdFlags,
     #[allow(dead_code)] // used for shard selection (stage 9)
     pub first_key: i8,
@@ -260,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("zscan", -3, R, ONE, zset::zscan),
     // keys
     spec("del", -2, W, ALL, keys::del),
-    spec("unlink", -2, W, ALL, keys::del),
+    spec("unlink", -2, W, ALL, keys::unlink),
     spec("exists", -2, R, ALL, keys::exists),
     spec("type", 2, R, ONE, keys::type_),
     spec("copy", -3, WM, (1, 2, 1), keys::copy),
@@ -345,6 +344,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// A command that was refused before running.
+    pub fn none() -> Self {
+        Outcome {
+            spec: None,
+            dirty: 0,
+            rewrite: None,
+        }
+    }
+
     /// True if the command changed data and must be appended to the AOF.
     pub fn is_logged_write(&self) -> bool {
         self.dirty > 0 && self.spec.is_some_and(|s| s.flags.contains(CmdFlags::WRITE))
@@ -378,8 +386,8 @@ pub fn run_command(
     let mut left = Vec::new();
     for e in effects {
         match e {
-            Effect::FlushAll => dbs.iter_mut().for_each(|d| {
-                d.clear();
+            Effect::FlushAll { lazy } => dbs.iter_mut().for_each(|d| {
+                d.flush(lazy);
             }),
             e => left.push(e),
         }

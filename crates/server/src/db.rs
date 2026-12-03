@@ -1,5 +1,6 @@
 //! Keyspace: `Db` is the single access point for all commands.
 
+use crate::persist::bg::{self, Task};
 use bytes::Bytes;
 use ds::{Dict, IntSet};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -95,6 +96,17 @@ impl Value {
         }
     }
 
+    /// Roughly how many allocations dropping the value frees (elements of a collection).
+    pub fn free_effort(&self) -> usize {
+        match self {
+            Value::Str(_) => 1,
+            Value::List(c) => c.len(),
+            Value::Hash(c) => c.len(),
+            Value::Set(c) => c.len(),
+            Value::ZSet(c) => c.len(),
+        }
+    }
+
     /// True for a collection with no elements (such a key must not exist).
     pub fn is_empty_collection(&self) -> bool {
         match self {
@@ -107,10 +119,28 @@ impl Value {
     }
 }
 
+/// Values with more elements than this are freed on the background thread (Redis
+/// `LAZYFREE_THRESHOLD`).
+pub const LAZYFREE_THRESHOLD: usize = 64;
+
+/// Drop a removed value: a big collection (or any value when `always`) goes to the background
+/// thread, the rest is freed in place. Returns true if the value was handed off.
+pub fn free_value(v: Value, always: bool) -> bool {
+    if always || v.free_effort() > LAZYFREE_THRESHOLD {
+        bg::submit_global(Task::Drop(Box::new(v)));
+        true
+    } else {
+        drop(v);
+        false
+    }
+}
+
 pub struct Entry {
     pub value: Value,
     /// Absolute expiry time in unix milliseconds; the key is expired once `now > expire_at`.
     pub expire_at: Option<u64>,
+    /// LRU clock (`Db::lru_clock`) at the last access.
+    pub lru: u32,
 }
 
 /// Number of keys sampled per round of the active expire cycle.
@@ -124,10 +154,13 @@ pub struct Db {
     expires: Dict<Bytes, ()>,
     /// Time seen by every command of the current loop iteration.
     now: u64,
-    /// When set, keys deleted by lazy or active expiry are recorded in `expired_log`
-    /// (the AOF turns them into `DEL`).
-    pub log_expired: bool,
-    pub expired_log: Vec<Bytes>,
+    /// Cached coarse clock stamped into `Entry::lru` on every access (seconds; set by the
+    /// cron tick).
+    lru_clock: u32,
+    /// When set, keys deleted by the server itself (lazy or active expiry, eviction) are
+    /// recorded in `del_log` (the AOF turns them into `DEL`).
+    pub log_deletes: bool,
+    pub del_log: Vec<Bytes>,
 }
 
 impl Default for Db {
@@ -142,8 +175,9 @@ impl Db {
             dict: Dict::new(),
             expires: Dict::new(),
             now: 0,
-            log_expired: false,
-            expired_log: Vec::new(),
+            lru_clock: 0,
+            log_deletes: false,
+            del_log: Vec::new(),
         }
     }
 
@@ -153,6 +187,14 @@ impl Db {
 
     pub fn now(&self) -> u64 {
         self.now
+    }
+
+    pub fn set_lru_clock(&mut self, clock: u32) {
+        self.lru_clock = clock;
+    }
+
+    pub fn lru_clock(&self) -> u32 {
+        self.lru_clock
     }
 
     fn is_expired(&self, e: &Entry) -> bool {
@@ -168,14 +210,21 @@ impl Db {
                 return None;
             }
         }
-        self.dict.get_mut(key)
+        let clock = self.lru_clock;
+        let e = self.dict.get_mut(key)?;
+        e.lru = clock;
+        Some(e)
     }
 
     /// Delete a key found expired, remembering it for the AOF.
     fn expire_remove(&mut self, key: &[u8]) {
         self.remove(key);
-        if self.log_expired {
-            self.expired_log.push(Bytes::copy_from_slice(key));
+        self.log_delete(key);
+    }
+
+    fn log_delete(&mut self, key: &[u8]) {
+        if self.log_deletes {
+            self.del_log.push(Bytes::copy_from_slice(key));
         }
     }
 
@@ -241,14 +290,17 @@ impl Db {
 
     /// Insert or overwrite with an explicit expiry.
     pub fn insert(&mut self, key: &[u8], value: Value, expire_at: Option<u64>) {
+        let lru = self.lru_clock;
         if let Some(e) = self.dict.get_mut(key) {
             e.value = value;
+            e.lru = lru;
         } else {
             self.dict.insert(
                 Bytes::copy_from_slice(key),
                 Entry {
                     value,
                     expire_at: None,
+                    lru,
                 },
             );
         }
@@ -295,6 +347,13 @@ impl Db {
         Some(e.value)
     }
 
+    /// Remove a key unless it is already expired (an expired key is deleted as by lazy
+    /// expiry and `None` is returned).
+    pub fn remove_live(&mut self, key: &[u8]) -> Option<Value> {
+        self.live(key)?;
+        self.remove(key)
+    }
+
     /// Remove a live key together with its TTL (RENAME / MOVE).
     pub fn take_with_ttl(&mut self, key: &[u8]) -> Option<(Value, Option<u64>)> {
         let ttl = self.live(key)?.expire_at;
@@ -311,6 +370,57 @@ impl Db {
         self.dict.clear();
         self.expires.clear();
         n
+    }
+
+    /// Remove every key (FLUSHDB). With `lazy` (ASYNC) the old tables are handed whole to the
+    /// background thread instead of being freed here. Returns the number of keys.
+    pub fn flush(&mut self, lazy: bool) -> usize {
+        if !lazy {
+            return self.clear();
+        }
+        let n = self.dict.len();
+        if n > 0 {
+            let dict = std::mem::take(&mut self.dict);
+            let expires = std::mem::take(&mut self.expires);
+            bg::submit_global(Task::Drop(Box::new((dict, expires))));
+        }
+        n
+    }
+
+    /// Eviction candidates: every key, or (`volatile`) only keys with a TTL.
+    pub fn candidates(&self, volatile: bool) -> usize {
+        if volatile {
+            self.expires.len()
+        } else {
+            self.dict.len()
+        }
+    }
+
+    /// One random eviction candidate (see `candidates`).
+    pub fn sample(&self, volatile: bool) -> Option<(&Bytes, &Entry)> {
+        if volatile {
+            let (k, _) = self.expires.random_entry()?;
+            self.dict.peek(k).map(|e| (k, e))
+        } else {
+            self.dict.random_entry()
+        }
+    }
+
+    /// Whether `key` is still a candidate (pool entries can be stale).
+    pub fn is_candidate(&self, key: &[u8], volatile: bool) -> bool {
+        self.dict
+            .peek(key)
+            .is_some_and(|e| !volatile || e.expire_at.is_some())
+    }
+
+    /// Delete a key chosen by eviction (logged as `DEL` for the AOF). The value is freed in
+    /// place, so the memory counter drops before the eviction loop checks it again.
+    pub fn evict(&mut self, key: &[u8]) -> bool {
+        let found = self.remove(key).is_some();
+        if found {
+            self.log_delete(key);
+        }
+        found
     }
 
     /// One `Dict::scan` step: calls `f` for every live entry in the visited buckets and

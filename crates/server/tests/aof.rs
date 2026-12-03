@@ -378,3 +378,77 @@ fn appendonly_off_writes_nothing() {
     c.ok(&["set", "a", "1"]);
     assert!(!dir.aof().exists());
 }
+
+#[test]
+fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
+    let dir = Dir::new("multi");
+    {
+        let srv = dir.start("always");
+        let mut c = Client::connect(&srv);
+        c.ok(&["set", "before", "1"]);
+        c.ok(&["multi"]);
+        c.ok(&["set", "t1", "a"]);
+        c.ok(&["select", "2"]);
+        c.ok(&["incr", "t2"]);
+        c.ok(&["get", "t2"]);
+        assert_eq!(
+            c.cmd(&["exec"]),
+            R::Arr(Some(vec![
+                R::Simple("OK".into()),
+                R::Simple("OK".into()),
+                R::Int(1),
+                R::Bulk(Some(b"1".to_vec())),
+            ]))
+        );
+        // A transaction with a single write is logged as that write alone.
+        c.ok(&["multi"]);
+        c.ok(&["set", "single", "1"]);
+        c.ok(&["get", "single"]);
+        c.ok(&["exec"]);
+        // Blocking pops inside MULTI do not block; a served one is logged as RPOP.
+        c.ok(&["rpush", "l", "x"]);
+        c.ok(&["multi"]);
+        c.ok(&["brpop", "l", "0"]);
+        c.ok(&["brpop", "l", "0"]);
+        assert_eq!(
+            c.cmd(&["exec"]),
+            R::Arr(Some(vec![
+                R::Arr(Some(vec![
+                    R::Bulk(Some(b"l".to_vec())),
+                    R::Bulk(Some(b"x".to_vec()))
+                ])),
+                R::Arr(None),
+            ]))
+        );
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(dir.aof()).unwrap()).into_owned();
+    let cmds: Vec<&str> = text
+        .split("\r\n")
+        .filter(|l| !l.starts_with('*') && !l.starts_with('$') && !l.is_empty())
+        .collect();
+    let joined = cmds.join(" ");
+    assert!(
+        joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),
+        "{joined}"
+    );
+    assert_eq!(joined.matches("MULTI").count(), 1, "{joined}");
+
+    // A crash in the middle of writing a transaction: drop the whole MULTI block.
+    let good_len = std::fs::metadata(dir.aof()).unwrap().len();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.aof())
+        .unwrap();
+    f.write_all(b"*1\r\n$5\r\nMULTI\r\n*3\r\n$3\r\nSET\r\n$4\r\nhalf\r\n$1\r\n1\r\n*3\r\n$3\r\nSET\r\n$4\r\nhal")
+        .unwrap();
+    drop(f);
+    let srv = dir.start("always");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["get", "t1"]), R::Bulk(Some(b"a".to_vec())));
+    assert_eq!(c.cmd(&["get", "half"]), R::Bulk(None));
+    c.ok(&["select", "2"]);
+    assert_eq!(c.cmd(&["llen", "l"]), R::Int(0));
+    assert_eq!(c.cmd(&["get", "single"]), R::Bulk(Some(b"1".to_vec())));
+    assert_eq!(c.cmd(&["get", "t2"]), R::Bulk(Some(b"1".to_vec())));
+    assert_eq!(std::fs::metadata(dir.aof()).unwrap().len(), good_len);
+}

@@ -9,6 +9,12 @@ use bytes::Bytes;
 use resp::RespWrite;
 
 pub fn ping(ctx: &mut Ctx, argv: &[Bytes]) {
+    if argv.len() <= 2 && ctx.client.in_pubsub() {
+        // Subscribe mode (RESP2): a push-like two-element array.
+        ctx.out.array_len(2);
+        ctx.out.bulk(b"pong");
+        return ctx.out.bulk(argv.get(1).map_or(&b""[..], |a| a));
+    }
     match argv.len() {
         1 => ctx.out.simple("PONG"),
         2 => ctx.out.bulk(&argv[1]),
@@ -129,9 +135,12 @@ pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
         bg::pending_frees(),
     ));
     s.push_str(&format!(
-        "# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\n\r\n",
+        "# Clients\r\nblocked_clients:{}\r\n\r\n# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
+        super::blocked_clients(),
         evict::evicted_keys(),
         bg::lazyfreed_objects(),
+        ctx.pubsub.num_channels(),
+        ctx.pubsub.num_patterns(),
     ));
     s.push_str("# Keyspace\r\n");
     let n = ctx.db.len();

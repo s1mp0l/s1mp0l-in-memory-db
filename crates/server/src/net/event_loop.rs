@@ -1,16 +1,17 @@
 use super::conn::Conn;
 use crate::clock::{Clock, SystemClock};
-use crate::cmd::{CmdFlags, CommandTable, Effect, Outcome, run_command};
+use crate::cmd::{self, CommandTable, Effect, PubSub, release_client, run_command, unblock_client};
 use crate::config;
 use crate::db::{Db, NUM_DBS};
 use crate::evict::{self, Evictor};
 use crate::mem;
 use crate::persist::aof::{self, Aof, AofConfig};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token};
 use resp::{ProtoError, RespWrite};
 use slab::Slab;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,6 +30,9 @@ const READ_BUDGET: usize = 1024 * 1024;
 /// Max commands executed per connection per iteration (fairness).
 const MAX_CMDS_PER_EVENT: usize = 1000;
 pub const MAX_OUT_BUF: usize = 64 * 1024 * 1024;
+/// Output limit for messages pushed to subscribers (Redis `client-output-buffer-limit pubsub`
+/// hard limit): a subscriber that does not read is disconnected.
+pub const PUBSUB_OUT_LIMIT: usize = 32 * 1024 * 1024;
 const SHRINK_ABOVE: usize = 1024 * 1024;
 
 fn key_of(t: Token) -> usize {
@@ -52,6 +56,9 @@ pub struct EventLoop {
     aof: Option<Aof>,
     want_rewrite: bool,
     evictor: Evictor,
+    pubsub: PubSub,
+    /// Connections waiting in a blocking command.
+    blocked: HashSet<usize>,
 }
 
 /// Evict keys while memory is above `maxmemory`. False: a DENYOOM command must get OOM.
@@ -115,6 +122,8 @@ impl EventLoop {
             aof: None,
             want_rewrite: false,
             evictor: Evictor::new(),
+            pubsub: PubSub::default(),
+            blocked: HashSet::new(),
         })
     }
 
@@ -170,7 +179,13 @@ impl EventLoop {
         while !stop.load(Ordering::Relaxed) {
             // Do not sleep while some connection still has unprocessed input.
             let timeout = if self.resume.is_empty() {
-                CRON_INTERVAL.saturating_sub(self.last_cron.elapsed())
+                let cron = CRON_INTERVAL.saturating_sub(self.last_cron.elapsed());
+                match self.next_block_deadline() {
+                    Some(d) => {
+                        cron.min(Duration::from_millis(d.saturating_sub(self.clock.now_ms())))
+                    }
+                    None => cron,
+                }
             } else {
                 Duration::ZERO
             };
@@ -181,6 +196,7 @@ impl EventLoop {
             }
 
             self.refresh_time();
+            self.timeout_blocked();
             let mut accept = false;
             ready.clear();
             for ev in events.iter() {
@@ -276,7 +292,9 @@ impl EventLoop {
                         .register(&mut stream, token_of(key), Interest::READABLE)
                         .is_ok()
                     {
-                        entry.insert(Conn::new(stream));
+                        let mut conn = Conn::new(stream);
+                        conn.state.id = key;
+                        entry.insert(conn);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -346,6 +364,11 @@ impl EventLoop {
 
         let mut n_cmds = 0;
         loop {
+            let c = &mut self.conns[key];
+            // A blocked client does not run the rest of its pipeline until it is woken up.
+            if c.state.blocked.is_some() {
+                break;
+            }
             if n_cmds >= MAX_CMDS_PER_EVENT {
                 more_input = true;
                 break;
@@ -353,35 +376,10 @@ impl EventLoop {
             match c.parser.parse(&mut c.inbuf) {
                 Ok(Some(argv)) => {
                     n_cmds += 1;
-                    // maxmemory: evict first; if that fails, refuse commands that may grow memory.
-                    let refused = !evict_to_limit(&mut self.evictor, &mut self.dbs)
-                        && argv
-                            .first()
-                            .and_then(|n| self.table.lookup(n))
-                            .is_some_and(|s| s.flags.contains(CmdFlags::DENYOOM));
-                    let (outcome, effects) = if refused {
-                        c.out.error(evict::ERR_OOM);
-                        (Outcome::none(), Vec::new())
-                    } else {
-                        run_command(&self.table, &mut self.dbs, &mut c.state, &mut c.out, &argv)
-                    };
-                    if let Some(aof) = &mut self.aof {
-                        // Evicted and lazily expired keys were deleted before the command's own
-                        // change.
-                        log_deletes(aof, &mut self.dbs);
-                        if outcome.is_logged_write() {
-                            match &outcome.rewrite {
-                                Some(cmds) => cmds.iter().for_each(|cmd| aof.feed(c.state.db, cmd)),
-                                None => aof.feed(c.state.db, &argv),
-                            }
-                        }
-                    }
-                    for e in effects {
-                        match e {
-                            Effect::RewriteAof => self.want_rewrite = true,
-                            Effect::FlushAll { .. } => {}
-                        }
-                    }
+                    // maxmemory: evict first; if that fails, commands that may grow memory get OOM.
+                    let oom = !evict_to_limit(&mut self.evictor, &mut self.dbs);
+                    self.run_for(key, &argv, oom);
+                    let c = &mut self.conns[key];
                     if c.state.close {
                         c.closing = true;
                         c.inbuf.clear();
@@ -406,6 +404,7 @@ impl EventLoop {
                 }
             }
         }
+        let c = &mut self.conns[key];
         if c.inbuf.is_empty() && c.inbuf.capacity() > SHRINK_ABOVE {
             c.inbuf = BytesMut::new();
         }
@@ -417,6 +416,168 @@ impl EventLoop {
         if !c.out.is_empty() || c.closing || c.eof {
             self.queue_write(key);
         }
+    }
+
+    /// Run one command of connection `key`, log it, apply its effects, then serve clients
+    /// blocked on keys it touched (after the command, never from its middle).
+    fn run_for(&mut self, key: usize, argv: &[Bytes], oom: bool) {
+        let c = &mut self.conns[key];
+        let (outcome, effects) = run_command(
+            &self.table,
+            &mut self.dbs,
+            &mut self.pubsub,
+            &mut c.state,
+            &mut c.out,
+            argv,
+            oom,
+        );
+        if c.state.blocked.is_some() && self.blocked.insert(key) {
+            cmd::set_blocked_clients(self.blocked.len());
+        }
+        if let Some(aof) = &mut self.aof {
+            // Evictions and expiries not attributed to a command come first.
+            log_deletes(aof, &mut self.dbs);
+            for (db, cmd) in &outcome.log {
+                aof.feed(*db, cmd);
+            }
+        }
+        self.apply_effects(effects);
+        self.serve_ready_keys();
+    }
+
+    fn apply_effects(&mut self, effects: Vec<Effect>) {
+        for e in effects {
+            match e {
+                Effect::RewriteAof => self.want_rewrite = true,
+                Effect::FlushAll { .. } => {}
+                Effect::Send { client, data } => {
+                    let Some(c) = self.conns.get_mut(client) else {
+                        continue;
+                    };
+                    if c.dead {
+                        continue;
+                    }
+                    c.out.extend_from_slice(&data);
+                    if c.out.len() > PUBSUB_OUT_LIMIT {
+                        // Slow subscriber: drop it rather than buffer without bound.
+                        self.mark_dead(client);
+                    } else {
+                        self.queue_write(client);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wake clients blocked on keys that were touched, in blocking order, while the key can
+    /// still serve them. A woken client re-runs its command, which may make more keys ready
+    /// (BLMOVE into a list others wait on), so repeat until nothing is ready.
+    fn serve_ready_keys(&mut self) {
+        loop {
+            let mut ready: Vec<(usize, Bytes)> = Vec::new();
+            for (i, db) in self.dbs.iter_mut().enumerate() {
+                ready.extend(db.take_ready().into_iter().map(|k| (i, k)));
+            }
+            if ready.is_empty() {
+                return;
+            }
+            for (dbi, k) in ready {
+                for id in self.dbs[dbi].waiters(&k) {
+                    let Some(c) = self.conns.get(id) else {
+                        continue;
+                    };
+                    let Some(b) = &c.state.blocked else { continue };
+                    if c.dead {
+                        continue;
+                    }
+                    if !self.dbs[dbi].can_serve(&k, b.kind) {
+                        break;
+                    }
+                    self.wake(id);
+                }
+            }
+        }
+    }
+
+    /// Unblock `id` and re-run its blocking command (it finds the data now).
+    fn wake(&mut self, id: usize) {
+        let c = &mut self.conns[id];
+        let Some(b) = unblock_client(&mut self.dbs, &mut c.state) else {
+            return;
+        };
+        self.blocked.remove(&id);
+        let c = &mut self.conns[id];
+        let (outcome, effects) = run_command(
+            &self.table,
+            &mut self.dbs,
+            &mut self.pubsub,
+            &mut c.state,
+            &mut c.out,
+            &b.argv,
+            false,
+        );
+        if c.state.blocked.is_some() {
+            self.blocked.insert(id);
+        }
+        cmd::set_blocked_clients(self.blocked.len());
+        if let Some(aof) = &mut self.aof {
+            log_deletes(aof, &mut self.dbs);
+            for (db, cmd) in &outcome.log {
+                aof.feed(*db, cmd);
+            }
+        }
+        self.apply_effects(effects);
+        self.after_unblock(id);
+    }
+
+    /// A client left the blocked state: flush its reply and continue its pipeline.
+    fn after_unblock(&mut self, id: usize) {
+        self.queue_write(id);
+        let c = &mut self.conns[id];
+        if !c.in_resume && !c.dead {
+            c.in_resume = true;
+            self.resume.push(id);
+        }
+    }
+
+    /// Earliest deadline of a blocked client (to shorten the poll timeout).
+    fn next_block_deadline(&self) -> Option<u64> {
+        self.blocked
+            .iter()
+            .filter_map(|&id| self.conns.get(id)?.state.blocked.as_ref()?.deadline_ms)
+            .min()
+    }
+
+    /// Blocked clients whose timeout passed get a null reply.
+    fn timeout_blocked(&mut self) {
+        if self.blocked.is_empty() {
+            return;
+        }
+        let now = self.dbs[0].now();
+        let due: Vec<usize> = self
+            .blocked
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.conns
+                    .get(id)
+                    .and_then(|c| c.state.blocked.as_ref()?.deadline_ms)
+                    .is_some_and(|d| d <= now)
+            })
+            .collect();
+        for id in due {
+            self.blocked.remove(&id);
+            let c = &mut self.conns[id];
+            if let Some(b) = unblock_client(&mut self.dbs, &mut c.state) {
+                if b.null_bulk {
+                    c.out.null();
+                } else {
+                    c.out.null_array();
+                }
+            }
+            self.after_unblock(id);
+        }
+        cmd::set_blocked_clients(self.blocked.len());
     }
 
     fn flush_pending(&mut self) {
@@ -490,6 +651,10 @@ impl EventLoop {
             if self.conns.contains(key) {
                 let mut c = self.conns.remove(key);
                 let _ = self.poll.registry().deregister(&mut c.stream);
+                release_client(&mut self.dbs, &mut self.pubsub, &mut c.state);
+                if self.blocked.remove(&key) {
+                    cmd::set_blocked_clients(self.blocked.len());
+                }
                 self.resume.retain(|&k| k != key);
             }
         }

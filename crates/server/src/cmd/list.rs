@@ -3,6 +3,7 @@
 use super::{
     Ctx, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, normalize_index, normalize_range, parse_i64,
 };
+use crate::db::BlockKind;
 use bytes::Bytes;
 use resp::RespWrite;
 use std::collections::VecDeque;
@@ -308,6 +309,102 @@ pub fn rpoplpush(ctx: &mut Ctx, argv: &[Bytes]) {
     move_generic(ctx, &argv[1], &argv[2], End::Tail, End::Head)
 }
 
+fn end_pop_name(end: End) -> &'static [u8] {
+    match end {
+        End::Head => b"LPOP",
+        End::Tail => b"RPOP",
+    }
+}
+
+fn end_name(end: End) -> &'static [u8] {
+    match end {
+        End::Head => b"LEFT",
+        End::Tail => b"RIGHT",
+    }
+}
+
+/// BLPOP / BRPOP key [key ...] timeout: pop from the first non-empty list, else block.
+/// Served pops go to the AOF as LPOP / RPOP.
+fn bpop_generic(ctx: &mut Ctx, argv: &[Bytes], end: End) {
+    let deadline = match super::parse_timeout(&argv[argv.len() - 1], ctx.db.now()) {
+        Ok(d) => d,
+        Err(e) => return ctx.out.error(e),
+    };
+    let keys = &argv[1..argv.len() - 1];
+    for key in keys {
+        let l = match ctx.db.get_typed_mut::<List>(key) {
+            Err(_) => return ctx.out.error(ERR_WRONGTYPE),
+            Ok(None) => continue,
+            Ok(Some(l)) => l,
+        };
+        let e = pop_one(l, end).expect("lists are never empty");
+        ctx.db.drop_if_empty(key);
+        ctx.dirty += 1;
+        ctx.out.array_len(2);
+        ctx.out.bulk(key);
+        ctx.out.bulk(&e);
+        ctx.propagate(vec![Bytes::from_static(end_pop_name(end)), key.clone()]);
+        return;
+    }
+    if ctx.client.deny_blocking {
+        return ctx.out.null_array();
+    }
+    ctx.block(keys, deadline, BlockKind::List, argv, false);
+}
+
+pub fn blpop(ctx: &mut Ctx, argv: &[Bytes]) {
+    bpop_generic(ctx, argv, End::Head)
+}
+pub fn brpop(ctx: &mut Ctx, argv: &[Bytes]) {
+    bpop_generic(ctx, argv, End::Tail)
+}
+
+/// BLMOVE / BRPOPLPUSH: move at once if the source has elements, else block on the source.
+/// The destination type is only checked when an element is moved. Logged as LMOVE.
+fn bmove_generic(ctx: &mut Ctx, argv: &[Bytes], from: End, to: End, timeout: &[u8]) {
+    let deadline = match super::parse_timeout(timeout, ctx.db.now()) {
+        Ok(d) => d,
+        Err(e) => return ctx.out.error(e),
+    };
+    let (src, dst) = (&argv[1], &argv[2]);
+    match ctx.db.get_typed::<List>(src) {
+        Err(_) => ctx.out.error(ERR_WRONGTYPE),
+        Ok(Some(_)) => {
+            move_generic(ctx, src, dst, from, to);
+            if ctx.dirty > 0 {
+                ctx.propagate(vec![
+                    Bytes::from_static(b"LMOVE"),
+                    src.clone(),
+                    dst.clone(),
+                    Bytes::from_static(end_name(from)),
+                    Bytes::from_static(end_name(to)),
+                ]);
+            }
+        }
+        Ok(None) if ctx.client.deny_blocking => ctx.out.null(),
+        Ok(None) => ctx.block(
+            std::slice::from_ref(src),
+            deadline,
+            BlockKind::List,
+            argv,
+            true,
+        ),
+    }
+}
+
+/// BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout
+pub fn blmove(ctx: &mut Ctx, argv: &[Bytes]) {
+    let (Some(from), Some(to)) = (parse_end(&argv[3]), parse_end(&argv[4])) else {
+        return ctx.out.error(ERR_SYNTAX);
+    };
+    bmove_generic(ctx, argv, from, to, &argv[5])
+}
+
+/// BRPOPLPUSH source destination timeout
+pub fn brpoplpush(ctx: &mut Ctx, argv: &[Bytes]) {
+    bmove_generic(ctx, argv, End::Tail, End::Head, &argv[3])
+}
+
 /// LPOS key element [RANK rank] [COUNT num] [MAXLEN len]
 pub fn lpos(ctx: &mut Ctx, argv: &[Bytes]) {
     let (mut rank, mut count, mut maxlen) = (1i64, None::<i64>, 0i64);
@@ -403,12 +500,22 @@ pub fn lpos(ctx: &mut Ctx, argv: &[Bytes]) {
 
 /// LMPOP numkeys key [key ...] <LEFT | RIGHT> [COUNT count]
 pub fn lmpop(ctx: &mut Ctx, argv: &[Bytes]) {
+    mpop_generic(ctx, argv, 1, None)
+}
+
+/// BLMPOP timeout numkeys key [key ...] <LEFT | RIGHT> [COUNT count]
+pub fn blmpop(ctx: &mut Ctx, argv: &[Bytes]) {
+    mpop_generic(ctx, argv, 2, Some(&argv[1]))
+}
+
+/// LMPOP / BLMPOP: `nk` is the index of numkeys; `timeout` is set for the blocking form.
+fn mpop_generic(ctx: &mut Ctx, argv: &[Bytes], nk: usize, timeout: Option<&Bytes>) {
     const BAD_NUMKEYS: &str = "ERR numkeys should be greater than 0";
-    let numkeys = match parse_i64(&argv[1]) {
+    let numkeys = match parse_i64(&argv[nk]) {
         Some(n) if n >= 1 => n as usize,
         _ => return ctx.out.error(BAD_NUMKEYS),
     };
-    let dir_idx = 2 + numkeys;
+    let dir_idx = nk + 1 + numkeys;
     if dir_idx >= argv.len() {
         return ctx.out.error(ERR_SYNTAX);
     }
@@ -424,7 +531,13 @@ pub fn lmpop(ctx: &mut Ctx, argv: &[Bytes]) {
         },
         _ => return ctx.out.error(ERR_SYNTAX),
     }
-    for key in &argv[2..dir_idx] {
+    let deadline = match timeout.map(|t| super::parse_timeout(t, ctx.db.now())) {
+        Some(Err(e)) => return ctx.out.error(e),
+        Some(Ok(d)) => d,
+        None => None,
+    };
+    let keys = &argv[nk + 1..dir_idx];
+    for key in keys {
         let l = match ctx.db.get_typed_mut::<List>(key) {
             Err(_) => return ctx.out.error(ERR_WRONGTYPE),
             Ok(None) => continue,
@@ -440,7 +553,17 @@ pub fn lmpop(ctx: &mut Ctx, argv: &[Bytes]) {
         for e in &popped {
             ctx.out.bulk(e);
         }
+        if timeout.is_some() {
+            ctx.propagate(vec![
+                Bytes::from_static(end_pop_name(end)),
+                key.clone(),
+                Bytes::from(n.to_string()),
+            ]);
+        }
         return;
     }
-    ctx.out.null_array();
+    if timeout.is_none() || ctx.client.deny_blocking {
+        return ctx.out.null_array();
+    }
+    ctx.block(keys, deadline, BlockKind::List, argv, false);
 }

@@ -6,7 +6,7 @@
 use super::hash::rand_u64;
 use super::string::parse_float;
 use super::{Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, parse_i64};
-use crate::db::{Db, Value};
+use crate::db::{BlockKind, Db, Value};
 use crate::glob::glob_match;
 use bytes::{Bytes, BytesMut};
 use ds::{ScoreBound, ZSet};
@@ -690,11 +690,65 @@ pub fn zpopmax(ctx: &mut Ctx, argv: &[Bytes]) {
 
 /// ZMPOP numkeys key [key ...] MIN|MAX [COUNT count]
 pub fn zmpop(ctx: &mut Ctx, argv: &[Bytes]) {
-    let numkeys = match parse_i64(&argv[1]) {
+    mpop_generic(ctx, argv, 1, None)
+}
+
+/// BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]
+pub fn bzmpop(ctx: &mut Ctx, argv: &[Bytes]) {
+    mpop_generic(ctx, argv, 2, Some(&argv[1]))
+}
+
+fn pop_name(max: bool) -> &'static [u8] {
+    if max { b"ZPOPMAX" } else { b"ZPOPMIN" }
+}
+
+/// BZPOPMIN / BZPOPMAX key [key ...] timeout: reply [key, member, score]; logged as ZPOP*.
+fn bzpop_generic(ctx: &mut Ctx, argv: &[Bytes], max: bool) {
+    let deadline = match super::parse_timeout(&argv[argv.len() - 1], ctx.db.now()) {
+        Ok(d) => d,
+        Err(e) => return ctx.out.error(e),
+    };
+    let keys = &argv[1..argv.len() - 1];
+    for key in keys {
+        let z = match ctx.db.get_typed_mut::<ZSet>(key) {
+            Err(_) => return ctx.out.error(ERR_WRONGTYPE),
+            Ok(None) => continue,
+            Ok(Some(z)) => z,
+        };
+        let v = pop_n(z, max, 1);
+        ctx.db.drop_if_empty(key);
+        let Some((m, s)) = v.into_iter().next() else {
+            continue;
+        };
+        ctx.dirty += 1;
+        ctx.out.array_len(3);
+        ctx.out.bulk(key);
+        ctx.out.bulk(&m);
+        put_score(ctx.out, s);
+        ctx.propagate(vec![Bytes::from_static(pop_name(max)), key.clone()]);
+        return;
+    }
+    if ctx.client.deny_blocking {
+        return ctx.out.null_array();
+    }
+    ctx.block(keys, deadline, BlockKind::ZSet, argv, false);
+}
+
+pub fn bzpopmin(ctx: &mut Ctx, argv: &[Bytes]) {
+    bzpop_generic(ctx, argv, false)
+}
+
+pub fn bzpopmax(ctx: &mut Ctx, argv: &[Bytes]) {
+    bzpop_generic(ctx, argv, true)
+}
+
+/// ZMPOP / BZMPOP: `nk` is the index of numkeys; `timeout` is set for the blocking form.
+fn mpop_generic(ctx: &mut Ctx, argv: &[Bytes], nk: usize, timeout: Option<&Bytes>) {
+    let numkeys = match parse_i64(&argv[nk]) {
         Some(n) if n >= 1 => n as usize,
         _ => return ctx.out.error("ERR numkeys should be greater than 0"),
     };
-    let dir = 2 + numkeys;
+    let dir = nk + 1 + numkeys;
     if dir >= argv.len() {
         return ctx.out.error(ERR_SYNTAX);
     }
@@ -714,7 +768,13 @@ pub fn zmpop(ctx: &mut Ctx, argv: &[Bytes]) {
         },
         _ => return ctx.out.error(ERR_SYNTAX),
     }
-    for key in &argv[2..dir] {
+    let deadline = match timeout.map(|t| super::parse_timeout(t, ctx.db.now())) {
+        Some(Err(e)) => return ctx.out.error(e),
+        Some(Ok(d)) => d,
+        None => None,
+    };
+    let keys = &argv[nk + 1..dir];
+    for key in keys {
         let z = match ctx.db.get_typed_mut::<ZSet>(key) {
             Err(_) => return ctx.out.error(ERR_WRONGTYPE),
             Ok(None) => continue,
@@ -731,9 +791,19 @@ pub fn zmpop(ctx: &mut Ctx, argv: &[Bytes]) {
             ctx.out.bulk(m);
             put_score(ctx.out, *s);
         }
+        if timeout.is_some() {
+            ctx.propagate(vec![
+                Bytes::from_static(pop_name(max)),
+                key.clone(),
+                Bytes::from(v.len().to_string()),
+            ]);
+        }
         return;
     }
-    ctx.out.null_array();
+    if timeout.is_none() || ctx.client.deny_blocking {
+        return ctx.out.null_array();
+    }
+    ctx.block(keys, deadline, BlockKind::ZSet, argv, false);
 }
 
 // ---- union / inter / diff ----

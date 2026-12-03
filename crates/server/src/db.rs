@@ -380,6 +380,16 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Queue `key` for the blocked clients again without flagging watchers (a client that was
+    /// holding the head of its queue left: the ones behind it get a chance).
+    pub fn signal_ready(&mut self, key: &[u8]) {
+        if self.blocking.contains_key(key) && !self.ready_set.contains(key) {
+            let k = Bytes::copy_from_slice(key);
+            self.ready_set.insert(k.clone());
+            self.ready.push(k);
+        }
+    }
+
     /// Keys touched while clients were blocked on them (cleared).
     pub fn take_ready(&mut self) -> Vec<Bytes> {
         if self.ready.is_empty() {

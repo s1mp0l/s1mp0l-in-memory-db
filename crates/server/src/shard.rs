@@ -9,7 +9,7 @@
 use crate::clock::{Clock, SystemClock};
 use crate::cmd::{self, Blocked, ClientState, Effect, PubSub, run_command};
 use crate::config;
-use crate::db::{Db, NUM_DBS, Value, free_value};
+use crate::db::{BlockKind, Db, NUM_DBS, Value, free_value};
 use crate::evict::{self, Evictor};
 use crate::mem;
 use crate::persist::aof::{self, Aof, AofConfig};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Owner shard of `key` among `n`.
@@ -55,10 +55,24 @@ impl PushTx {
     }
 }
 
-/// A client blocked on keys of this shard; the reply goes to its connection through `tx`.
+/// A client blocked on keys of this shard.
 struct Waiter {
     blocked: Blocked,
-    tx: oneshot::Sender<Bytes>,
+    tx: WaiterTx,
+}
+
+enum WaiterTx {
+    /// The command runs here when a key is ready; the reply goes to the connection.
+    Local(oneshot::Sender<Bytes>),
+    /// The command needs keys of other shards too (`BLPOP a b` across shards, `BLMOVE` to
+    /// another shard). When one of its keys here is ready the connection is notified and
+    /// retries the whole command under the global barrier. Until it does, the client holds the
+    /// head of the key's queue (the ones behind it are not served: FIFO across shards).
+    Remote {
+        notify: Arc<Notify>,
+        /// Counted in `blocked_clients` (only on one of its shards).
+        primary: bool,
+    },
 }
 
 /// How a command decides that memory is exhausted.
@@ -71,6 +85,8 @@ pub enum Oom {
     Ask,
     /// Second attempt after `NeedMemory`: whether another shard managed to free memory.
     OthersFreed(bool),
+    /// Never refuse (a command of a cross-shard transaction: `EXEC` checked memory once).
+    Ignore,
 }
 
 pub enum Exec {
@@ -247,6 +263,7 @@ impl Shard {
                 local_fail
             }
             Oom::OthersFreed(freed) => local_fail && !freed,
+            Oom::Ignore => false,
         };
         let (outcome, effects) = run_command(
             &mut self.dbs,
@@ -262,7 +279,13 @@ impl Shard {
         let res = match client.blocked.take() {
             Some(b) => {
                 let (tx, rx) = oneshot::channel();
-                self.waiters.insert(client.id, Waiter { blocked: b, tx });
+                self.waiters.insert(
+                    client.id,
+                    Waiter {
+                        blocked: b,
+                        tx: WaiterTx::Local(tx),
+                    },
+                );
                 Exec::Blocked(rx)
             }
             None => Exec::Done,
@@ -335,8 +358,12 @@ impl Shard {
 
     // ---------------------------------------------------------------- blocking commands
 
+    /// Blocked clients (one waiting on several shards counts on one of them).
     pub fn blocked_clients(&self) -> usize {
-        self.waiters.len()
+        self.waiters
+            .values()
+            .filter(|w| !matches!(w.tx, WaiterTx::Remote { primary: false, .. }))
+            .count()
     }
 
     /// Wake clients blocked on keys that were touched, in blocking order, while the key can
@@ -357,6 +384,11 @@ impl Shard {
                         continue;
                     };
                     if !self.dbs[dbi].can_serve(&k, w.blocked.kind) {
+                        break;
+                    }
+                    if let WaiterTx::Remote { notify, .. } = &w.tx {
+                        // It holds the key until it retries (see `WaiterTx::Remote`).
+                        notify.notify_one();
                         break;
                     }
                     self.wake(id);
@@ -380,6 +412,9 @@ impl Shard {
     fn wake(&mut self, id: usize) {
         let Some(w) = self.take_waiter(id) else {
             return;
+        };
+        let WaiterTx::Local(tx) = w.tx else {
+            unreachable!("remote waiters are only notified");
         };
         let mut client = ClientState {
             id,
@@ -405,12 +440,11 @@ impl Shard {
                     id,
                     Waiter {
                         blocked: b,
-                        tx: w.tx,
+                        tx: WaiterTx::Local(tx),
                     },
                 );
             }
             None => {
-                let tx = w.tx;
                 let reply = out.freeze();
                 self.defer(Box::new(move || {
                     let _ = tx.send(reply);
@@ -419,9 +453,47 @@ impl Shard {
         }
     }
 
-    /// The connection of a blocked client went away. False if it was already served.
+    /// The connection of a blocked client went away, or a client waiting on several shards
+    /// was served or timed out. False if it was not blocked here. The keys a remote waiter was
+    /// holding are offered to the clients behind it.
     pub fn cancel_blocked(&mut self, id: usize) -> bool {
-        self.take_waiter(id).is_some()
+        let Some(w) = self.take_waiter(id) else {
+            return false;
+        };
+        if matches!(w.tx, WaiterTx::Remote { .. }) {
+            self.refresh_time();
+            for k in &w.blocked.keys {
+                self.dbs[w.blocked.db].signal_ready(k);
+            }
+            self.serve_ready_keys();
+        }
+        true
+    }
+
+    /// Block client `id` on `keys` of database `db` for a command spanning shards (see
+    /// `WaiterTx::Remote`); the connection handles the timeout.
+    pub fn block_remote(
+        &mut self,
+        id: usize,
+        db: usize,
+        keys: Vec<Bytes>,
+        kind: BlockKind,
+        notify: Arc<Notify>,
+        primary: bool,
+    ) {
+        for k in &keys {
+            self.dbs[db].block_on(k, id);
+        }
+        let blocked = Blocked {
+            db,
+            keys,
+            deadline_ms: None,
+            kind,
+            argv: Vec::new(),
+            null_bulk: false,
+        };
+        let tx = WaiterTx::Remote { notify, primary };
+        self.waiters.insert(id, Waiter { blocked, tx });
     }
 
     /// Earliest deadline (unix ms) of a client blocked here.
@@ -446,13 +518,16 @@ impl Shard {
             .collect();
         for id in due {
             let w = self.take_waiter(id).expect("listed");
+            let WaiterTx::Local(tx) = w.tx else {
+                continue;
+            };
             let mut out = BytesMut::new();
             if w.blocked.null_bulk {
                 out.null();
             } else {
                 out.null_array();
             }
-            let _ = w.tx.send(out.freeze());
+            let _ = tx.send(out.freeze());
         }
     }
 
@@ -497,6 +572,65 @@ impl Shard {
         for (db, k) in keys {
             self.dbs[*db].unwatch(k, id);
         }
+    }
+
+    /// EXEC of a cross-shard transaction: whether one of the client's watched `keys` of this
+    /// shard changed (or expired) since WATCH. The watches are dropped either way.
+    pub fn check_watches(&mut self, id: usize, keys: &[(usize, Bytes)]) -> bool {
+        self.refresh_time();
+        let failed = keys.iter().any(|(db, k)| self.dbs[*db].watch_failed(k, id));
+        self.unwatch(id, keys);
+        failed
+    }
+
+    // ---------------------------------------------------------------- global barrier
+
+    /// The global barrier reached this shard: what it logs until `end_barrier` is one group
+    /// for the AOF loader (`MULTI` / `EXEC` if more than one command).
+    pub fn begin_barrier(&mut self) {
+        if let Some(aof) = &mut self.aof {
+            aof.begin_multi();
+        }
+    }
+
+    pub fn end_barrier(&mut self) {
+        if let Some(aof) = &mut self.aof {
+            aof.end_multi();
+        }
+    }
+
+    // ---------------------------------------------------------------- pipelines
+
+    /// Run consecutive pipelined commands of one connection whose keys all belong to this shard
+    /// (one message instead of one per command). Returns the replies and the end offset of
+    /// each one. It stops before a command that needs memory freed on other shards first
+    /// (`Exec::NeedMemory`); the connection runs the rest one by one.
+    pub fn execute_batch(
+        &mut self,
+        id: usize,
+        db: usize,
+        cmds: &[Vec<Bytes>],
+    ) -> (BytesMut, Vec<usize>) {
+        let mut c = ClientState {
+            id,
+            db,
+            ..Default::default()
+        };
+        let mut out = BytesMut::new();
+        let mut ends = Vec::with_capacity(cmds.len());
+        for argv in cmds {
+            match self.execute(&mut c, argv, &mut out, Oom::Ask) {
+                Exec::Done => ends.push(out.len()),
+                Exec::NeedMemory => break,
+                Exec::Blocked(_) => {
+                    // Not expected: blocking commands are not batched.
+                    self.cancel_blocked(id);
+                    out.null_array();
+                    ends.push(out.len());
+                }
+            }
+        }
+        (out, ends)
     }
 
     // ---------------------------------------------------------------- cron

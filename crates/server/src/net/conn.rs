@@ -1,6 +1,7 @@
-//! One client connection: a task on the thread that accepted it. Reads requests, runs each
-//! command through the router (awaiting it before the next one, so replies stay in order),
-//! writes replies, and forwards pub/sub messages pushed by the thread's shard.
+//! One client connection: a task on the thread that accepted it. Reads requests, parses every
+//! complete command in the buffer, runs them through the router (awaiting each command, or
+//! each group of pipelined commands, before the next, so replies stay in order), writes
+//! replies, and forwards pub/sub messages pushed by the thread's shard.
 
 use super::router::Step;
 use super::server::Router;
@@ -8,6 +9,7 @@ use crate::cmd::ClientState;
 use crate::shard::PushTx;
 use bytes::{Bytes, BytesMut};
 use resp::{Parser, ProtoError, RespWrite};
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,6 +22,8 @@ const READ_CHUNK: usize = 16 * 1024;
 /// Replies are written once this much is buffered, even in the middle of a pipeline.
 const FLUSH_AT: usize = 64 * 1024;
 const SHRINK_ABOVE: usize = 1024 * 1024;
+/// Commands parsed ahead from the input buffer (a pipeline) before running them.
+const MAX_QUEUE: usize = 1024;
 
 /// Client ids are unique across threads (blocking queues and WATCH lists use them).
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -67,55 +71,95 @@ async fn run(
     let mut out = BytesMut::new();
     let mut parser = Parser::new();
     let mut eof = false;
+    // Commands parsed but not run yet (a pipeline; the router may group them per shard).
+    let mut queue: VecDeque<Vec<Bytes>> = VecDeque::new();
     loop {
         // Run every complete command in the buffer.
         loop {
-            match parser.parse(&mut inbuf) {
-                Ok(Some(argv)) => {
-                    match r.dispatch(client, argv, &mut out).await {
-                        Step::Done => {}
-                        Step::Closed => return Ok(()),
-                        Step::Blocked(mut rx, shard) => {
-                            // Replies before the blocking command go out now; the rest of the
-                            // pipeline waits until it is served, times out or the peer leaves.
-                            write_out(stream, r, &mut out).await?;
-                            loop {
-                                inbuf.reserve(READ_CHUNK);
-                                tokio::select! {
-                                    reply = &mut rx => {
-                                        match reply {
-                                            Ok(b) => out.extend_from_slice(&b),
-                                            Err(_) => return Ok(()),
-                                        }
-                                        break;
+            let mut perr = None;
+            while queue.len() < MAX_QUEUE {
+                match parser.parse(&mut inbuf) {
+                    Ok(Some(argv)) => queue.push_back(argv),
+                    Ok(None) => break,
+                    Err(e) => {
+                        perr = Some(e);
+                        break;
+                    }
+                }
+            }
+            if queue.is_empty() && perr.is_none() {
+                break;
+            }
+            while !queue.is_empty() {
+                match r.dispatch_next(client, &mut queue, &mut out).await {
+                    Step::Done => {}
+                    Step::Closed => return Ok(()),
+                    Step::Blocked(mut rx, shard) => {
+                        // Replies before the blocking command go out now; the rest of the
+                        // pipeline waits until it is served, times out or the peer leaves.
+                        write_out(stream, r, &mut out).await?;
+                        loop {
+                            inbuf.reserve(READ_CHUNK);
+                            tokio::select! {
+                                reply = &mut rx => {
+                                    match reply {
+                                        Ok(b) => out.extend_from_slice(&b),
+                                        Err(_) => return Ok(()),
                                     }
-                                    n = stream.read_buf(&mut inbuf) => {
-                                        if !matches!(n, Ok(m) if m > 0) {
-                                            r.cancel_blocked(shard, client.id).await;
-                                            return Ok(());
-                                        }
+                                    break;
+                                }
+                                n = stream.read_buf(&mut inbuf) => {
+                                    if !matches!(n, Ok(m) if m > 0) {
+                                        r.cancel_blocked(shard, client.id).await;
+                                        return Ok(());
                                     }
                                 }
                             }
                         }
                     }
-                    if client.close {
+                    Step::BlockedMulti(w) => {
                         write_out(stream, r, &mut out).await?;
-                        return Ok(());
-                    }
-                    if out.len() >= FLUSH_AT {
-                        write_out(stream, r, &mut out).await?;
+                        let id = client.id;
+                        let served = {
+                            let wait = r.wait_multi(&w, client, &mut out);
+                            tokio::pin!(wait);
+                            loop {
+                                inbuf.reserve(READ_CHUNK);
+                                tokio::select! {
+                                    ok = &mut wait => break Some(ok),
+                                    n = stream.read_buf(&mut inbuf) => {
+                                        if !matches!(n, Ok(m) if m > 0) {
+                                            break None;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        match served {
+                            Some(true) => {}
+                            Some(false) => return Ok(()),
+                            None => {
+                                r.cancel_multi(&w, id).await;
+                                return Ok(());
+                            }
+                        }
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    match e {
-                        ProtoError::Invalid(m) => out.error(&format!("ERR Protocol error: {m}")),
-                        ProtoError::TooBig => out.error("ERR Protocol error: invalid bulk length"),
-                    }
+                if client.close {
                     write_out(stream, r, &mut out).await?;
                     return Ok(());
                 }
+                if out.len() >= FLUSH_AT {
+                    write_out(stream, r, &mut out).await?;
+                }
+            }
+            if let Some(e) = perr {
+                match e {
+                    ProtoError::Invalid(m) => out.error(&format!("ERR Protocol error: {m}")),
+                    ProtoError::TooBig => out.error("ERR Protocol error: invalid bulk length"),
+                }
+                write_out(stream, r, &mut out).await?;
+                return Ok(());
             }
         }
         write_out(stream, r, &mut out).await?;

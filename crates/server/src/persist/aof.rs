@@ -149,6 +149,10 @@ pub struct Aof {
     cur_db: Option<usize>,
     unsynced: bool,
     last_sync: Instant,
+    /// Commands queued so far (`begin_multi` / `end_multi` count them).
+    feeds: usize,
+    /// Start of a group of commands to wrap in `MULTI` / `EXEC`: buffer offset and `feeds`.
+    multi_mark: Option<(usize, usize)>,
 }
 
 pub struct RewriteStats {
@@ -179,6 +183,8 @@ impl Aof {
             cur_db: None,
             unsynced: false,
             last_sync: Instant::now(),
+            feeds: 0,
+            multi_mark: None,
         })
     }
 
@@ -189,6 +195,26 @@ impl Aof {
             self.cur_db = Some(db);
         }
         encode_command(&mut self.buf, argv);
+        self.feeds += 1;
+    }
+
+    /// Start a group of commands that loading must apply all or nothing (this shard's part of a
+    /// cross-shard transaction or command). The buffer is not flushed until `end_multi`.
+    pub fn begin_multi(&mut self) {
+        self.multi_mark = Some((self.buf.len(), self.feeds));
+    }
+
+    /// End the group: wrap it in `MULTI` / `EXEC` if it holds more than one command.
+    pub fn end_multi(&mut self) {
+        let Some((pos, feeds)) = self.multi_mark.take() else {
+            return;
+        };
+        if self.feeds - feeds > 1 && pos <= self.buf.len() {
+            let mut multi = Vec::new();
+            encode_command(&mut multi, &[&b"MULTI"[..]]);
+            self.buf.splice(pos..pos, multi);
+            encode_command(&mut self.buf, &[&b"EXEC"[..]]);
+        }
     }
 
     /// Queue the commands that set `key` in database `db` to `value` (or delete it): `DEL` plus
@@ -197,6 +223,7 @@ impl Aof {
         self.feed(db, &[&b"DEL"[..], key]);
         if let Some((v, t)) = value {
             rewrite_entry(&mut self.buf, key, v, t);
+            self.feeds += 1;
         }
     }
 
@@ -206,6 +233,8 @@ impl Aof {
         if self.buf.is_empty() {
             return;
         }
+        // Not expected inside a group; if it happens the group just loses its wrapping.
+        self.multi_mark = None;
         if let Err(e) = (&*self.file).write_all(&self.buf) {
             fatal("write", &e);
         }
@@ -266,6 +295,8 @@ impl Aof {
         // Everything queued so far is already part of the rewritten file.
         self.buf.clear();
         self.cur_db = None;
+        // A group in progress is now part of the rewritten file.
+        self.multi_mark = None;
         self.file = Arc::new(open_append(&path)?);
         self.unsynced = false;
         Ok(RewriteStats {

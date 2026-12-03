@@ -4,13 +4,14 @@
 
 use super::conn;
 use crate::shard::Shard;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -51,6 +52,16 @@ impl ShardHandle {
         rx
     }
 
+    /// Queue a raw job (it sends its own reply, if any).
+    fn send_raw(&self, job: ShardFn) -> bool {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.tx.send(job).is_err() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     /// One hop: run `f` on the shard and wait for its result (`None`: shutting down).
     #[allow(dead_code)] // part of the documented interface; the router uses `submit`
     pub async fn run<R: Send + 'static>(
@@ -73,12 +84,18 @@ pub struct Router {
     pub shards: Arc<Vec<ShardHandle>>,
     /// Wakes the local shard loop (a fast-path command blocked with a deadline).
     pub wake_loop: Rc<Notify>,
+    /// While this thread holds the global barrier: a channel to each parked shard.
+    parked: Parked,
+    /// Running the queued commands of a cross-shard transaction (under the barrier).
+    pub in_tx: Cell<bool>,
 }
 
 /// The result of a hop: computed in place (local shard) or on its way from another thread.
 pub enum Pending<R> {
     Ready(R),
     Wait(oneshot::Receiver<R>),
+    /// The shard is shutting down.
+    Gone,
 }
 
 impl<R> Pending<R> {
@@ -87,6 +104,16 @@ impl<R> Pending<R> {
         match self {
             Pending::Ready(r) => Some(r),
             Pending::Wait(rx) => rx.await.ok(),
+            Pending::Gone => None,
+        }
+    }
+
+    /// The result of a hop made under the global barrier (always computed already).
+    pub fn now(self) -> Option<R> {
+        match self {
+            Pending::Ready(r) => Some(r),
+            Pending::Gone => None,
+            Pending::Wait(_) => panic!("hop not computed in place under the barrier"),
         }
     }
 }
@@ -100,10 +127,22 @@ impl Router {
         f: impl FnOnce(&mut Shard) -> R + Send + 'static,
     ) -> Pending<R> {
         if i == self.id {
-            Pending::Ready(f(&mut self.local.borrow_mut()))
-        } else {
-            Pending::Wait(self.shards[i].submit(f))
+            return Pending::Ready(f(&mut self.local.borrow_mut()));
         }
+        if let Some(parked) = &*self.parked.borrow() {
+            // Under the barrier: the shard's thread waits for jobs on its park channel; this
+            // thread waits for the result (nothing else may run here meanwhile).
+            let (tx, rx) = std_mpsc::sync_channel(1);
+            let job: ShardFn = Box::new(move |s| {
+                let _ = tx.send(f(s));
+            });
+            let sent = parked[i].as_ref().is_some_and(|p| p.send(job).is_ok());
+            return match rx.recv() {
+                Ok(r) if sent => Pending::Ready(r),
+                _ => Pending::Gone,
+            };
+        }
+        Pending::Wait(self.shards[i].submit(f))
     }
 
     /// One hop to shard `i` (`None`: shutting down).
@@ -128,9 +167,111 @@ impl Router {
         Some(out)
     }
 
+    /// Whether this thread holds the global barrier.
+    pub fn in_barrier(&self) -> bool {
+        self.parked.borrow().is_some()
+    }
+
+    /// Take the global barrier: pause every other shard (each one's thread runs only the jobs
+    /// this thread sends on its park channel) and keep this thread's shard to ourselves by
+    /// not yielding until `release`. Only one thread holds the barrier at a time (a global
+    /// lock taken first), so two barriers never wait for each other. `None`: shutting down.
+    ///
+    /// Between `barrier` and `release` the caller must not wait on anything else: run the
+    /// section with `run_now`, which checks that.
+    pub async fn barrier(&self) -> Option<BarrierGuard> {
+        assert!(!self.in_barrier(), "the barrier is not reentrant");
+        let lock = BARRIER_LOCK.lock().await;
+        let mut parked = Vec::with_capacity(self.n);
+        let mut acks = Vec::with_capacity(self.n);
+        let mut done = Vec::with_capacity(self.n);
+        for i in 0..self.n {
+            if i == self.id {
+                parked.push(None);
+                continue;
+            }
+            let (ptx, prx) = std_mpsc::channel::<ShardFn>();
+            let (ack_tx, ack_rx) = oneshot::channel::<()>();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let park: ShardFn = Box::new(move |s| {
+                if ack_tx.send(()).is_err() {
+                    return;
+                }
+                s.begin_barrier();
+                // Blocks this shard's thread until the holder drops the sender.
+                while let Ok(job) = prx.recv() {
+                    job(s);
+                }
+                s.end_barrier();
+                s.flush();
+                let _ = done_tx.send(());
+            });
+            if !self.shards[i].send_raw(park) {
+                return None;
+            }
+            parked.push(Some(ptx));
+            acks.push(ack_rx);
+            done.push(done_rx);
+        }
+        // On failure `parked` is dropped here: the shards already parked resume.
+        for a in acks {
+            a.await.ok()?;
+        }
+        self.local.borrow_mut().begin_barrier();
+        *self.parked.borrow_mut() = Some(parked);
+        Some(BarrierGuard {
+            _lock: lock,
+            parked: Rc::clone(&self.parked),
+            done: std::mem::take(&mut done),
+        })
+    }
+
+    /// Resume the other shards and wait until each has written its AOF buffer.
+    pub async fn release(&self, mut g: BarrierGuard) -> bool {
+        self.local.borrow_mut().end_barrier();
+        self.parked.borrow_mut().take();
+        let mut ok = true;
+        for d in std::mem::take(&mut g.done) {
+            ok &= d.await.is_ok();
+        }
+        ok
+    }
+
     /// Write the local shard's AOF buffer and release its deferred replies.
     pub fn flush_local(&self) {
         self.local.borrow_mut().flush();
+    }
+}
+
+/// Held while a thread holds the global barrier.
+static BARRIER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Park channels of the other shards while this thread holds the barrier.
+type Parked = Rc<RefCell<Option<Vec<Option<std_mpsc::Sender<ShardFn>>>>>>;
+
+pub struct BarrierGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    parked: Parked,
+    done: Vec<oneshot::Receiver<()>>,
+}
+
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        // Normally `release` did this already; after a panic in the section it resumes the
+        // other shards (dropping their park channels).
+        self.parked.borrow_mut().take();
+    }
+}
+
+/// Run a section that must complete without waiting (under the global barrier every hop is
+/// computed in place). Panics if it would wait: that would let other tasks of this thread
+/// touch the local shard in the middle of the section.
+pub fn run_now<F: Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => r,
+        std::task::Poll::Pending => panic!("a barrier section waited"),
     }
 }
 
@@ -205,6 +346,8 @@ pub fn run_thread(
             local: Rc::new(RefCell::new(shard)),
             shards,
             wake_loop: Rc::new(Notify::new()),
+            parked: Rc::new(RefCell::new(None)),
+            in_tx: Cell::new(false),
         });
         tokio::task::spawn_local(accept_loop(listener, Rc::clone(&router)));
         shard_loop(&router, rx).await;

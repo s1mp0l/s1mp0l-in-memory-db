@@ -3,20 +3,28 @@
 //! - One shard (`--threads 1`): every command runs on it, exactly as before stage 9.
 //! - Commands whose keys all belong to one shard run there as a whole, with the client state
 //!   moved along (fast path without a channel when it is this thread's shard). This covers
-//!   every single-key command, blocking commands, WATCH and EXEC of a single-shard
-//!   transaction, and multi-key commands whose keys happen to share a shard.
+//!   every single-key command, blocking commands on one shard, WATCH and EXEC of a
+//!   single-shard transaction, and multi-key commands whose keys happen to share a shard.
 //! - `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per shard,
 //!   sent in parallel and merged in argument order (`MSET` is not atomic across shards).
 //! - Global commands (`DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`, `SCAN`, `RANDOMKEY`, `INFO`,
 //!   `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `PUBSUB`) run on every shard and are merged.
-//! - Other multi-key commands spanning shards get a `CROSSSLOT` error (stage 9 part 2).
+//! - Everything else that spans shards runs under the global barrier (`Router::barrier`: every
+//!   other shard is parked, this thread does not yield): other multi-key commands (copied to a
+//!   scratch keyspace, run, written back), `EXEC` of a transaction spanning shards or queueing
+//!   a server-wide command, and blocking commands whose keys span shards (they wait on every
+//!   shard involved and retry under the barrier when one of them has data).
+//! - Pipelines: consecutive single-shard commands already parsed are sent as one message per
+//!   shard (`dispatch_next`); replies are reassembled in the original order.
 //!
-//! A connection awaits each command before parsing the next one, so replies stay in order.
+//! A connection awaits each command (or group) before the next one, so replies stay in order.
 
-use super::server::{Pending, Router};
+use super::server::{Pending, Router, run_now};
 use crate::cmd::keys::{matching_keys, parse_scan, scan_page, scan_reply};
 use crate::cmd::server::{InfoStats, format_info};
-use crate::cmd::{self, ClientState, CmdFlags, CommandSpec, PubSub, run_command};
+use crate::cmd::{
+    self, Blocked, ClientState, CmdFlags, CommandSpec, MultiState, PubSub, run_command,
+};
 use crate::db::{Db, NUM_DBS};
 use crate::evict::ERR_OOM;
 use crate::persist::snapshot;
@@ -25,8 +33,10 @@ use crate::shard::{Exec, Oom, shard_of};
 use crate::{config, mem};
 use bytes::{Bytes, BytesMut};
 use resp::RespWrite;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use tokio::sync::oneshot;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Notify, oneshot};
 
 /// What the connection does after a command.
 pub enum Step {
@@ -34,7 +44,30 @@ pub enum Step {
     Done,
     /// The client blocked on shard `.1`; the reply arrives on `.0`.
     Blocked(oneshot::Receiver<Bytes>, usize),
+    /// The client blocked on keys of several shards: `Router::wait_multi` serves it.
+    BlockedMulti(MultiWait),
     /// A shard is shutting down: close the connection.
+    Closed,
+}
+
+/// A blocking command waiting on keys of several shards (or needing several shards to run).
+pub struct MultiWait {
+    spec: &'static CommandSpec,
+    argv: Vec<Bytes>,
+    idx: Vec<usize>,
+    /// Notified by a shard when one of the keys has data.
+    notify: Arc<Notify>,
+    /// Shards the client is registered on.
+    shards: Vec<usize>,
+    deadline_ms: Option<u64>,
+    null_bulk: bool,
+}
+
+/// Outcome of a command run on a scratch keyspace (`gather`).
+enum Gathered {
+    Done,
+    /// It would block; nothing changed.
+    Blocked(Blocked),
     Closed,
 }
 
@@ -56,6 +89,9 @@ const GLOBAL: &[&str] = &[
 /// Commands that need the pub/sub table of the connection's own thread.
 const THREAD_LOCAL: &[&str] = &["subscribe", "unsubscribe", "psubscribe", "punsubscribe"];
 
+/// Longest run of pipelined commands grouped per shard at once.
+const MAX_GROUP: usize = 1024;
+
 /// The process is above `maxmemory`.
 fn over_limit() -> bool {
     let max = config::maxmemory();
@@ -76,7 +112,129 @@ fn lite(client: &ClientState) -> ClientState {
     }
 }
 
+/// Group `(database, key)` pairs by owner shard.
+fn by_shard(keys: Vec<(usize, Bytes)>, n: usize) -> BTreeMap<usize, Vec<(usize, Bytes)>> {
+    let mut groups: BTreeMap<usize, Vec<(usize, Bytes)>> = BTreeMap::new();
+    for (db, k) in keys {
+        groups.entry(shard_of(&k, n)).or_default().push((db, k));
+    }
+    groups
+}
+
 impl Router {
+    /// Run the command at the front of `queue` (parsed, not yet run), or a group of them: with
+    /// several shards, consecutive commands whose keys each belong to one shard are sent as one
+    /// message per shard and their replies appended in the original order. Consumes at least
+    /// one command.
+    pub async fn dispatch_next(
+        &self,
+        client: &mut ClientState,
+        queue: &mut VecDeque<Vec<Bytes>>,
+        out: &mut BytesMut,
+    ) -> Step {
+        if self.n > 1 && queue.len() > 1 {
+            let targets: Vec<usize> = queue
+                .iter()
+                .take(MAX_GROUP)
+                .map_while(|a| self.group_target(client, a))
+                .collect();
+            // A run of only local commands goes through `run_group` too: it runs them in place
+            // in one go (looking at the same commands again for each one would be quadratic).
+            if targets.len() > 1 {
+                return self.run_group(client, queue, &targets, out).await;
+            }
+        }
+        let argv = queue.pop_front().expect("non-empty queue");
+        self.dispatch(client, argv, out).await
+    }
+
+    /// The shard of a command that can be grouped with its neighbours in a pipeline: one with
+    /// keys, all on one shard, that does not block, is not server-wide and does not change the
+    /// client state, sent outside MULTI and subscribe mode.
+    fn group_target(&self, client: &ClientState, argv: &[Bytes]) -> Option<usize> {
+        if client.multi.is_some() || client.in_pubsub() {
+            return None;
+        }
+        let spec = cmd::table().lookup(argv.first()?)?;
+        if !arity_ok(spec, argv.len())
+            || spec.flags.contains(CmdFlags::BLOCKING)
+            || spec.flags.contains(CmdFlags::NO_QUEUE)
+            || GLOBAL.contains(&spec.name)
+            || THREAD_LOCAL.contains(&spec.name)
+        {
+            return None;
+        }
+        let mut target = None;
+        for i in spec.key_indices(argv) {
+            let s = shard_of(&argv[i], self.n);
+            match target {
+                None => target = Some(s),
+                Some(t) if t != s => return None,
+                _ => {}
+            }
+        }
+        target
+    }
+
+    /// Run the first `targets.len()` commands of `queue`, one message per shard.
+    async fn run_group(
+        &self,
+        client: &mut ClientState,
+        queue: &mut VecDeque<Vec<Bytes>>,
+        targets: &[usize],
+        out: &mut BytesMut,
+    ) -> Step {
+        let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Vec<Bytes>>)> = BTreeMap::new();
+        for (pos, (&t, argv)) in targets.iter().zip(queue.drain(..targets.len())).enumerate() {
+            let g = groups.entry(t).or_default();
+            g.0.push(pos);
+            g.1.push(argv);
+        }
+        let (id, db) = (client.id, client.db);
+        // Other shards first, so that they work while this thread runs its own part.
+        let local = groups.remove(&self.id);
+        let mut pending = Vec::with_capacity(groups.len() + 1);
+        for (s, (pos, cmds)) in groups.into_iter().chain(local.map(|g| (self.id, g))) {
+            let p = self.submit(s, move |sh| {
+                let (o, ends) = sh.execute_batch(id, db, &cmds);
+                (o.freeze(), ends, cmds)
+            });
+            pending.push((pos, p));
+        }
+        let mut replies: Vec<Bytes> = vec![Bytes::new(); targets.len()];
+        let mut rest: Vec<(usize, Vec<Bytes>)> = Vec::new();
+        for (pos, p) in pending {
+            let Some((o, ends, cmds)) = p.get().await else {
+                return Step::Closed;
+            };
+            let mut start = 0;
+            for (k, end) in ends.iter().enumerate() {
+                replies[pos[k]] = o.slice(start..*end);
+                start = *end;
+            }
+            rest.extend(
+                pos[ends.len()..]
+                    .iter()
+                    .copied()
+                    .zip(cmds.into_iter().skip(ends.len())),
+            );
+        }
+        // Commands a shard stopped at (memory to free elsewhere first) run one by one, in order
+        // per shard (commands of different shards touch different keys).
+        rest.sort_by_key(|(p, _)| *p);
+        for (p, argv) in rest {
+            let mut o = BytesMut::new();
+            if let Step::Closed = self.dispatch(client, argv, &mut o).await {
+                return Step::Closed;
+            }
+            replies[p] = o.freeze();
+        }
+        for r in replies {
+            out.extend_from_slice(&r);
+        }
+        Step::Done
+    }
+
     /// Run one parsed command for `client`; the reply (if any yet) is appended to `out`.
     pub async fn dispatch(
         &self,
@@ -87,18 +245,29 @@ impl Router {
         if self.n == 1 {
             return self.exec_on(0, client, argv, out).await;
         }
+        self.route(client, argv, out).await
+    }
+
+    /// `dispatch` with several shards. Inside a cross-shard EXEC (`in_tx`) the queued commands
+    /// come through here too, with the barrier held.
+    async fn route(&self, client: &mut ClientState, argv: Vec<Bytes>, out: &mut BytesMut) -> Step {
         let spec = match argv.first().and_then(|a| cmd::table().lookup(a)) {
             Some(s) if arity_ok(s, argv.len()) => s,
             // Unknown command or wrong arity: the error is produced locally.
             _ => return self.exec_on(self.id, client, argv, out).await,
         };
-        let queueing = client.multi.is_some() && !spec.flags.contains(CmdFlags::NO_QUEUE);
-        if queueing || (client.in_pubsub() && !spec.flags.contains(CmdFlags::PUBSUB)) {
-            return self.exec_on(self.id, client, argv, out).await;
+        let in_tx = self.in_tx.get();
+        if !in_tx {
+            let queueing = client.multi.is_some() && !spec.flags.contains(CmdFlags::NO_QUEUE);
+            if queueing || (client.in_pubsub() && !spec.flags.contains(CmdFlags::PUBSUB)) {
+                return self.exec_on(self.id, client, argv, out).await;
+            }
         }
         match spec.name {
-            "exec" => return self.exec_tx(client, argv, out).await,
-            "watch" if client.multi.is_none() => return self.watch(spec, client, argv, out).await,
+            "exec" if !in_tx => return self.exec_tx(client, argv, out).await,
+            "watch" if client.multi.is_none() && !in_tx => {
+                return self.watch(spec, client, argv, out).await;
+            }
             // WATCH inside MULTI: the local handler replies with the error.
             "watch" => return self.exec_on(self.id, client, argv, out).await,
             "unwatch" | "reset" => {
@@ -130,12 +299,8 @@ impl Router {
                 "mset" if argv.len() % 2 == 1 => {
                     self.split(spec.name, client, &argv, &idx, out).await
                 }
-                // Blocking commands wait on one shard.
-                name if spec.flags.contains(CmdFlags::BLOCKING) => {
-                    out.error(&format!(
-                        "CROSSSLOT Keys in request don't hash to the same shard ('{name}' across shards is not supported yet; use --threads 1)"
-                    ));
-                    Step::Done
+                _ if spec.flags.contains(CmdFlags::BLOCKING) && !client.deny_blocking => {
+                    self.block_multi(spec, client, argv, idx, out).await
                 }
                 _ => self.gather_run(spec, client, argv, &idx, out).await,
             },
@@ -150,7 +315,13 @@ impl Router {
         mut argv: Vec<Bytes>,
         out: &mut BytesMut,
     ) -> Step {
-        let mut oom = if self.n > 1 { Oom::Ask } else { Oom::Local };
+        let mut oom = if self.in_tx.get() {
+            Oom::Ignore
+        } else if self.n > 1 {
+            Oom::Ask
+        } else {
+            Oom::Local
+        };
         loop {
             let res = if i == self.id {
                 let r = self.local.borrow_mut().execute(client, &argv, out, oom);
@@ -161,12 +332,12 @@ impl Router {
                 r
             } else {
                 let mut c = std::mem::take(client);
-                let rx = self.shards[i].submit(move |s| {
+                let p = self.submit(i, move |s| {
                     let mut o = BytesMut::new();
                     let r = s.execute(&mut c, &argv, &mut o, oom);
                     (c, argv, o, r)
                 });
-                let Ok((c, a, o, r)) = rx.await else {
+                let Some((c, a, o, r)) = p.get().await else {
                     return Step::Closed;
                 };
                 *client = c;
@@ -208,14 +379,7 @@ impl Router {
             return true;
         }
         let id = client.id;
-        let mut groups: BTreeMap<usize, Vec<(usize, Bytes)>> = BTreeMap::new();
-        for (db, k) in std::mem::take(&mut client.watched) {
-            groups
-                .entry(shard_of(&k, self.n))
-                .or_default()
-                .push((db, k));
-        }
-        let pending: Vec<Pending<()>> = groups
+        let pending: Vec<Pending<()>> = by_shard(std::mem::take(&mut client.watched), self.n)
             .into_iter()
             .map(|(i, keys)| self.submit(i, move |s| s.unwatch(id, &keys)))
             .collect();
@@ -228,7 +392,7 @@ impl Router {
     }
 
     /// WATCH with keys on several shards: one WATCH per shard, in turn (the client state
-    /// records every key).
+    /// records every key; each shard flags the watches of its own keys).
     async fn watch(
         &self,
         spec: &CommandSpec,
@@ -254,8 +418,8 @@ impl Router {
         Step::Done
     }
 
-    /// EXEC: runs on the one shard that owns every key of the transaction (queued and
-    /// watched). Transactions spanning shards need the global barrier of stage 9 part 2.
+    /// EXEC. A transaction whose queued and watched keys all belong to one shard runs there
+    /// (atomic on its own). Otherwise it runs under the global barrier.
     async fn exec_tx(
         &self,
         client: &mut ClientState,
@@ -266,6 +430,10 @@ impl Router {
             return self.exec_on(self.id, client, argv, out).await;
         };
         if m.dirty {
+            // EXECABORT from the local handler; the watches may live on other shards.
+            if !self.release_watches(client).await {
+                return Step::Closed;
+            }
             return self.exec_on(self.id, client, argv, out).await;
         }
         let mut shards = BTreeSet::new();
@@ -286,20 +454,72 @@ impl Router {
             let target = shards.first().copied().unwrap_or(self.id);
             return self.exec_on(target, client, argv, out).await;
         }
-        client.multi = None;
-        if !self.release_watches(client).await {
+        let m = client.multi.take().expect("checked");
+        if m.flags.contains(CmdFlags::DENYOOM) && over_limit() {
+            match self.evict_elsewhere(self.n).await {
+                None => return Step::Closed,
+                Some(true) => {}
+                Some(false) => {
+                    if !self.release_watches(client).await {
+                        return Step::Closed;
+                    }
+                    out.error(&format!(
+                        "EXECABORT Transaction discarded because of: {ERR_OOM}"
+                    ));
+                    return Step::Done;
+                }
+            }
+        }
+        let Some(g) = self.barrier().await else {
+            return Step::Closed;
+        };
+        let step = run_now(self.exec_section(client, m, out));
+        if !self.release(g).await {
             return Step::Closed;
         }
-        out.error(
-            "CROSSSLOT EXECABORT Transaction discarded: its keys belong to several shards (or it contains a server-wide command); not supported yet with --threads > 1",
-        );
-        Step::Done
+        step
+    }
+
+    /// The body of a cross-shard EXEC, under the barrier: check the watches on their shards,
+    /// then route every queued command as if sent alone (blocking ones do not block).
+    async fn exec_section(
+        &self,
+        client: &mut ClientState,
+        m: MultiState,
+        out: &mut BytesMut,
+    ) -> Step {
+        let id = client.id;
+        let mut failed = false;
+        for (s, keys) in by_shard(std::mem::take(&mut client.watched), self.n) {
+            match self.submit(s, move |sh| sh.check_watches(id, &keys)).now() {
+                None => return Step::Closed,
+                Some(f) => failed |= f,
+            }
+        }
+        if failed {
+            out.null_array();
+            return Step::Done;
+        }
+        out.array_len(m.queued.len());
+        let deny = std::mem::replace(&mut client.deny_blocking, true);
+        self.in_tx.set(true);
+        let mut step = Step::Done;
+        for (_, argv) in m.queued {
+            // Boxed: `route` can come back here (it is what calls `exec_tx`).
+            if let Step::Closed = Box::pin(self.route(client, argv, out)).await {
+                step = Step::Closed;
+                break;
+            }
+        }
+        self.in_tx.set(false);
+        client.deny_blocking = deny;
+        step
     }
 
     /// A multi-key command whose keys live on several shards (RENAME, SMOVE, LMOVE, COPY,
-    /// SINTERSTORE, ZUNIONSTORE, MSETNX, ...): copy the keys from their shards, run the command
-    /// on a scratch keyspace here, then write back the keys it changed. Not atomic: another
-    /// client can change a key between the copy and the write-back.
+    /// SINTERSTORE, ZUNIONSTORE, MSETNX, ...), run atomically under the global barrier: the
+    /// keys are copied from their shards, the command runs on a scratch keyspace here, and the
+    /// keys it changed are written back.
     async fn gather_run(
         &self,
         spec: &CommandSpec,
@@ -308,6 +528,48 @@ impl Router {
         idx: &[usize],
         out: &mut BytesMut,
     ) -> Step {
+        if self.in_barrier() {
+            return match self.gather(spec, client, &argv, idx, out, false) {
+                Gathered::Closed => Step::Closed,
+                _ => Step::Done,
+            };
+        }
+        if spec.flags.contains(CmdFlags::DENYOOM) && over_limit() {
+            match self.evict_elsewhere(self.n).await {
+                None => return Step::Closed,
+                Some(false) => {
+                    out.error(ERR_OOM);
+                    return Step::Done;
+                }
+                Some(true) => {}
+            }
+        }
+        let Some(g) = self.barrier().await else {
+            return Step::Closed;
+        };
+        let r = self.gather(spec, client, &argv, idx, out, false);
+        if !self.release(g).await {
+            return Step::Closed;
+        }
+        match r {
+            Gathered::Closed => Step::Closed,
+            _ => Step::Done,
+        }
+    }
+
+    /// Copy the keys of `argv` from their shards, run the command on a scratch keyspace, and
+    /// write back the keys it changed. Must run under the barrier (every hop is in place). With
+    /// `may_block` a blocking command that finds nothing returns `Gathered::Blocked` without
+    /// changing anything or replying.
+    fn gather(
+        &self,
+        spec: &CommandSpec,
+        client: &ClientState,
+        argv: &[Bytes],
+        idx: &[usize],
+        out: &mut BytesMut,
+        may_block: bool,
+    ) -> Gathered {
         // COPY src dst DB n: the destination is in database n.
         let copy_db = (spec.name == "copy")
             .then(|| {
@@ -329,27 +591,13 @@ impl Router {
                 g.push((db, argv[i].clone()));
             }
         }
-        if spec.flags.contains(CmdFlags::DENYOOM) && over_limit() {
-            match self.evict_elsewhere(self.n).await {
-                None => return Step::Closed,
-                Some(false) => {
-                    out.error(ERR_OOM);
-                    return Step::Done;
-                }
-                Some(true) => {}
-            }
-        }
-        let pending: Vec<_> = groups
-            .into_iter()
-            .map(|(s, keys)| (s, self.submit(s, move |sh| sh.read_keys(keys))))
-            .collect();
         let mut scratch: Vec<Db> = (0..NUM_DBS).map(|_| Db::new()).collect();
         let now = self.local.borrow().now_ms();
         scratch.iter_mut().for_each(|d| d.set_now(now));
         let mut before: Vec<(usize, KeyState)> = Vec::new();
-        for (s, p) in pending {
-            let Some(states) = p.get().await else {
-                return Step::Closed;
+        for (s, keys) in groups {
+            let Some(states) = self.submit(s, move |sh| sh.read_keys(keys)).now() else {
+                return Gathered::Closed;
             };
             for st in states {
                 if let Some((v, t)) = &st.2 {
@@ -361,11 +609,15 @@ impl Router {
         let mut c = ClientState {
             id: client.id,
             db: client.db,
-            deny_blocking: true,
+            deny_blocking: !may_block,
             ..Default::default()
         };
         let mut pubsub = PubSub::default();
-        run_command(&mut scratch, &mut pubsub, &mut c, out, &argv, false, 0);
+        let mut o = BytesMut::new();
+        run_command(&mut scratch, &mut pubsub, &mut c, &mut o, argv, false, 0);
+        if let Some(b) = c.blocked.take() {
+            return Gathered::Blocked(b);
+        }
         let mut writes: BTreeMap<usize, Vec<KeyState>> = BTreeMap::new();
         for (s, (db, k, old)) in before {
             let new = scratch[db].lookup_with_ttl(&k);
@@ -373,16 +625,144 @@ impl Router {
                 writes.entry(s).or_default().push((db, k, new));
             }
         }
-        let pending: Vec<_> = writes
-            .into_iter()
-            .map(|(s, items)| self.submit(s, move |sh| sh.write_keys(items)))
-            .collect();
-        for p in pending {
-            if p.get().await.is_none() {
-                return Step::Closed;
+        for (s, items) in writes {
+            if self
+                .submit(s, move |sh| sh.write_keys(items))
+                .now()
+                .is_none()
+            {
+                return Gathered::Closed;
             }
         }
-        Step::Done
+        out.extend_from_slice(&o);
+        Gathered::Done
+    }
+
+    /// A blocking command whose keys span shards. Under the barrier: try it; if it would block,
+    /// register the client on every shard owning one of the keys it waits on (each shard
+    /// notifies it when such a key has data, and keeps that key for it until it retries).
+    async fn block_multi(
+        &self,
+        spec: &'static CommandSpec,
+        client: &ClientState,
+        argv: Vec<Bytes>,
+        idx: Vec<usize>,
+        out: &mut BytesMut,
+    ) -> Step {
+        let Some(g) = self.barrier().await else {
+            return Step::Closed;
+        };
+        let step = match self.gather(spec, client, &argv, &idx, out, true) {
+            Gathered::Done => Step::Done,
+            Gathered::Closed => Step::Closed,
+            Gathered::Blocked(b) => {
+                let notify = Arc::new(Notify::new());
+                let mut keys: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
+                for k in b.keys {
+                    keys.entry(shard_of(&k, self.n)).or_default().push(k);
+                }
+                let shards: Vec<usize> = keys.keys().copied().collect();
+                let (id, db, kind) = (client.id, b.db, b.kind);
+                let mut ok = true;
+                for (n, (s, ks)) in keys.into_iter().enumerate() {
+                    let nf = Arc::clone(&notify);
+                    ok &= self
+                        .submit(s, move |sh| sh.block_remote(id, db, ks, kind, nf, n == 0))
+                        .now()
+                        .is_some();
+                }
+                if ok {
+                    Step::BlockedMulti(MultiWait {
+                        spec,
+                        argv,
+                        idx,
+                        notify,
+                        shards,
+                        deadline_ms: b.deadline_ms,
+                        null_bulk: b.null_bulk,
+                    })
+                } else {
+                    Step::Closed
+                }
+            }
+        };
+        if !self.release(g).await {
+            return Step::Closed;
+        }
+        step
+    }
+
+    /// Wait until a client blocked on several shards is served or times out; the reply is
+    /// appended to `out`. False: shutting down. Cancel-safe at its await points (the
+    /// connection drops it when the peer goes away, then calls `cancel_multi`).
+    pub async fn wait_multi(
+        &self,
+        w: &MultiWait,
+        client: &ClientState,
+        out: &mut BytesMut,
+    ) -> bool {
+        loop {
+            let timeout = w.deadline_ms.map(|d| {
+                let now = self.local.borrow().now_ms();
+                Duration::from_millis(d.saturating_sub(now))
+            });
+            tokio::select! {
+                _ = w.notify.notified() => {}
+                _ = async {
+                    match timeout {
+                        Some(t) => tokio::time::sleep(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.cancel_multi(w, client.id).await;
+                    if w.null_bulk {
+                        out.null();
+                    } else {
+                        out.null_array();
+                    }
+                    return true;
+                }
+            }
+            let Some(g) = self.barrier().await else {
+                return false;
+            };
+            let served = match self.gather(w.spec, client, &w.argv, &w.idx, out, true) {
+                Gathered::Blocked(_) => Some(false),
+                Gathered::Closed => None,
+                Gathered::Done => {
+                    // Written back first, then the held keys are offered to the next waiters.
+                    let id = client.id;
+                    let mut ok = true;
+                    for &s in &w.shards {
+                        ok &= self
+                            .submit(s, move |sh| sh.cancel_blocked(id))
+                            .now()
+                            .is_some();
+                    }
+                    ok.then_some(true)
+                }
+            };
+            if !self.release(g).await {
+                return false;
+            }
+            match served {
+                Some(true) => return true,
+                Some(false) => {}
+                None => return false,
+            }
+        }
+    }
+
+    /// Take a client blocked on several shards out of their queues.
+    pub async fn cancel_multi(&self, w: &MultiWait, id: usize) {
+        let pending: Vec<_> = w
+            .shards
+            .iter()
+            .map(|&s| self.submit(s, move |sh| sh.cancel_blocked(id)))
+            .collect();
+        for p in pending {
+            let _ = p.get().await;
+        }
     }
 
     /// MGET / MSET / DEL / UNLINK / EXISTS with keys on several shards: one sub-command per
@@ -408,13 +788,18 @@ impl Router {
             g.1.push(pos);
         }
         let base = lite(client);
+        let oom = if self.in_tx.get() {
+            Oom::Ignore
+        } else {
+            Oom::Local
+        };
         let mut pending = Vec::with_capacity(groups.len());
         let mut positions = Vec::with_capacity(groups.len());
         for (s, (sub, pos)) in groups {
             let mut c = lite(&base);
             pending.push(self.submit(s, move |sh| {
                 let mut o = BytesMut::new();
-                sh.execute(&mut c, &sub, &mut o, Oom::Local);
+                sh.execute(&mut c, &sub, &mut o, oom);
                 o.freeze()
             }));
             positions.push(pos);
@@ -607,16 +992,19 @@ impl Router {
 
     /// SAVE: every shard serializes its records (in parallel, each at its own instant: the
     /// file is not a point-in-time image across shards), then the file is written off the
-    /// shard threads.
+    /// shard threads (on this thread when inside a cross-shard transaction: the barrier section
+    /// must not wait; the file is then a point-in-time image).
     async fn save(&self, out: &mut BytesMut) -> Step {
         let Some(parts) = self.all(|s| snapshot::serialize_dbs(&s.dbs)).await else {
             return Step::Closed;
         };
         let path = snapshot::config().path();
-        let res = tokio::task::spawn_blocking(move || {
-            snapshot::atomic_write(&path, |w| snapshot::write_parts(w, &parts))
-        })
-        .await;
+        let write = move || snapshot::atomic_write(&path, |w| snapshot::write_parts(w, &parts));
+        let res = if self.in_barrier() {
+            Ok(write())
+        } else {
+            tokio::task::spawn_blocking(write).await
+        };
         match res {
             Ok(Ok(())) => out.simple("OK"),
             Ok(Err(e)) => out.error(&format!(

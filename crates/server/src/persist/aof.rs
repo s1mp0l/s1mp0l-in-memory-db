@@ -4,7 +4,7 @@
 use super::bg::{self, Task};
 use super::snapshot::atomic_write;
 use crate::clock::Clock;
-use crate::cmd::{ClientState, CommandTable, PubSub, format_score, run_command};
+use crate::cmd::{ClientState, PubSub, format_score, run_command};
 use crate::db::{Db, SetRepr, Value};
 use bytes::{Bytes, BytesMut};
 use resp::Parser;
@@ -48,6 +48,47 @@ impl Default for AofConfig {
 impl AofConfig {
     pub fn path(&self) -> PathBuf {
         self.dir.join(&self.filename)
+    }
+
+    /// File of shard `i` out of `n`: the plain name with one shard (the stage 6 layout), else
+    /// `<name>.<i>-of-<n>`. The shard count is part of the name because keys are assigned to
+    /// shards by hash: files written with another `--threads` cannot be replayed per shard.
+    pub fn shard_path(&self, i: usize, n: usize) -> PathBuf {
+        if n == 1 {
+            self.path()
+        } else {
+            self.dir.join(format!("{}.{i}-of-{n}", self.filename))
+        }
+    }
+
+    /// Refuse to start when the directory holds AOF files of another shard count (resharding
+    /// an AOF is not implemented). Returns whether any file of the current layout exists.
+    pub fn check_layout(&self, n: usize) -> Result<bool, String> {
+        let ours: Vec<PathBuf> = (0..n).map(|i| self.shard_path(i, n)).collect();
+        let mut found = false;
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(_) => return Ok(false),
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let other_layout = name == self.filename
+                || name
+                    .strip_prefix(&format!("{}.", self.filename))
+                    .is_some_and(|rest| rest.contains("-of-") && !rest.contains(".tmp"));
+            if !other_layout {
+                continue;
+            }
+            if ours.contains(&e.path()) {
+                found = true;
+            } else {
+                return Err(format!(
+                    "{} belongs to a server started with a different --threads (this one has {n}); restart with the old value (AOF resharding is not implemented)",
+                    e.path().display()
+                ));
+            }
+        }
+        Ok(found)
     }
 
     /// Build the config from `--appendonly`, `--appendfilename`, `--appendfsync`, `--dir`
@@ -100,6 +141,8 @@ pub fn encode_command<A: AsRef<[u8]>>(buf: &mut Vec<u8>, argv: &[A]) {
 
 pub struct Aof {
     cfg: AofConfig,
+    /// This shard's file (`AofConfig::shard_path`).
+    path: PathBuf,
     file: Arc<File>,
     buf: Vec<u8>,
     /// Database last selected in the file (`None`: the next command needs a `SELECT`).
@@ -125,11 +168,12 @@ fn fatal(what: &str, e: &io::Error) -> ! {
 }
 
 impl Aof {
-    pub fn open(cfg: AofConfig) -> io::Result<Aof> {
+    pub fn open(cfg: AofConfig, path: PathBuf) -> io::Result<Aof> {
         std::fs::create_dir_all(&cfg.dir)?;
-        let file = open_append(&cfg.path())?;
+        let file = open_append(&path)?;
         Ok(Aof {
             cfg,
+            path,
             file: Arc::new(file),
             buf: Vec::new(),
             cur_db: None,
@@ -145,6 +189,15 @@ impl Aof {
             self.cur_db = Some(db);
         }
         encode_command(&mut self.buf, argv);
+    }
+
+    /// Queue the commands that set `key` in database `db` to `value` (or delete it): `DEL` plus
+    /// the rewrite form of the value. Used when a cross-shard command writes a key back.
+    pub fn feed_key(&mut self, db: usize, key: &Bytes, value: Option<(&Value, Option<u64>)>) {
+        self.feed(db, &[&b"DEL"[..], key]);
+        if let Some((v, t)) = value {
+            rewrite_entry(&mut self.buf, key, v, t);
+        }
     }
 
     /// Write the queued commands to the file (and fsync for `always`). Called before the
@@ -186,7 +239,7 @@ impl Aof {
     /// replaces the AOF and switches the live handle to it.
     pub fn rewrite(&mut self, dbs: &[Db]) -> io::Result<RewriteStats> {
         let start = Instant::now();
-        let path = self.cfg.path();
+        let path = self.path.clone();
         let mut keys = 0;
         let mut bytes = 0;
         atomic_write(&path, |w| {
@@ -303,12 +356,7 @@ pub struct LoadStats {
 /// Replay the AOF at `path` into `dbs` through the normal command dispatch, using a client
 /// without a socket (nothing is appended to the AOF meanwhile). A torn tail is cut off; any
 /// other damage is an error.
-pub fn load(
-    path: &Path,
-    dbs: &mut [Db],
-    table: &CommandTable,
-    clock: &dyn Clock,
-) -> Result<LoadStats, String> {
+pub fn load(path: &Path, dbs: &mut [Db], clock: &dyn Clock) -> Result<LoadStats, String> {
     let mut stats = LoadStats::default();
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(f) => f,
@@ -357,7 +405,7 @@ pub fn load(
                         set_now(dbs, clock);
                     }
                     out.clear();
-                    run_command(table, dbs, &mut pubsub, &mut client, &mut out, &argv, false);
+                    run_command(dbs, &mut pubsub, &mut client, &mut out, &argv, false, 0);
                     if out.first() == Some(&b'-') {
                         return Err(format!(
                             "{}: corrupted append-only file: command #{} ({}) ending at byte {} failed: {}. Fix or remove the file (redis-check-aof style repair is not implemented).",

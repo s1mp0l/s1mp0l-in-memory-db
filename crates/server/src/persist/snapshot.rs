@@ -243,6 +243,34 @@ pub fn write_snapshot(w: impl Write, dbs: &[&Db]) -> io::Result<()> {
     cw.inner.flush()
 }
 
+/// The records of every live entry of `dbs` (index = db number), without header or footer:
+/// one shard's part of a snapshot. `write_parts` assembles the parts into a file.
+pub fn serialize_dbs(dbs: &[Db]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for (i, db) in dbs.iter().enumerate() {
+        for (k, e) in db.live_entries() {
+            serialize_entry(&mut buf, i, k, e).expect("writing to a Vec cannot fail");
+        }
+    }
+    buf
+}
+
+/// A whole snapshot from per-shard record blocks (`serialize_dbs`).
+pub fn write_parts(w: impl Write, parts: &[Vec<u8>]) -> io::Result<()> {
+    let mut cw = CrcWriter {
+        inner: w,
+        crc: Crc::new(),
+    };
+    write_header(&mut cw)?;
+    for p in parts {
+        cw.write_all(p)?;
+    }
+    write_eof(&mut cw)?;
+    let crc = cw.crc.finish();
+    cw.inner.write_all(&crc.to_le_bytes())?;
+    cw.inner.flush()
+}
+
 /// Atomically replace `path`: temp file in the same directory, `sync_all`, `rename`, then
 /// fsync of the directory. A reader sees either the old or the new file, never a mix.
 pub fn atomic_write(
@@ -429,9 +457,8 @@ pub fn read_snapshot(r: impl Read, mut f: impl FnMut(Record)) -> io::Result<()> 
     Ok(())
 }
 
-/// Load `path` into `dbs` (appended to whatever they hold). Records are buffered so a corrupt
-/// file leaves `dbs` untouched. Returns the number of keys. Errors are phrased for the user.
-pub fn load(path: &Path, dbs: &mut [Db]) -> Result<usize, String> {
+/// Read and verify the whole file. Errors are phrased for the user.
+pub fn read_file(path: &Path) -> Result<Vec<Record>, String> {
     let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut recs = Vec::new();
     read_snapshot(io::BufReader::new(file), |r| recs.push(r)).map_err(|e| {
@@ -442,6 +469,14 @@ pub fn load(path: &Path, dbs: &mut [Db]) -> Result<usize, String> {
         };
         format!("snapshot {} is corrupt: {why}", path.display())
     })?;
+    Ok(recs)
+}
+
+/// Load `path` into `dbs` (appended to whatever they hold). Records are buffered so a corrupt
+/// file leaves `dbs` untouched. Returns the number of keys.
+#[cfg(test)]
+pub fn load(path: &Path, dbs: &mut [Db]) -> Result<usize, String> {
+    let recs = read_file(path)?;
     let n = recs.len();
     for (i, k, e) in recs {
         dbs[i].insert(&k, e.value, e.expire_at);

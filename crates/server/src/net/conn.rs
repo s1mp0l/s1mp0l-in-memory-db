@@ -1,42 +1,150 @@
-use crate::cmd::ClientState;
-use bytes::BytesMut;
-use mio::net::TcpStream;
-use resp::Parser;
+//! One client connection: a task on the thread that accepted it. Reads requests, runs each
+//! command through the router (awaiting it before the next one, so replies stay in order),
+//! writes replies, and forwards pub/sub messages pushed by the thread's shard.
 
-pub struct Conn {
-    pub stream: TcpStream,
-    pub inbuf: BytesMut,
-    pub out: BytesMut,
-    pub parser: Parser,
-    pub state: ClientState,
-    /// Flush `out`, then close (protocol error or peer EOF).
-    pub closing: bool,
-    /// Peer closed; close once input is drained and replies flushed.
-    pub eof: bool,
-    /// Registered with WRITABLE interest.
-    pub want_write: bool,
-    /// Already queued in `pending_writes` this iteration.
-    pub in_pending: bool,
-    /// Already queued in `resume` (has unprocessed input).
-    pub in_resume: bool,
-    /// Marked for deferred close.
-    pub dead: bool,
+use super::router::Step;
+use super::server::Router;
+use crate::cmd::ClientState;
+use crate::shard::PushTx;
+use bytes::{Bytes, BytesMut};
+use resp::{Parser, ProtoError, RespWrite};
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+const READ_CHUNK: usize = 16 * 1024;
+/// Replies are written once this much is buffered, even in the middle of a pipeline.
+const FLUSH_AT: usize = 64 * 1024;
+const SHRINK_ABOVE: usize = 1024 * 1024;
+
+/// Client ids are unique across threads (blocking queues and WATCH lists use them).
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+pub async fn serve(mut stream: TcpStream, r: Rc<Router>) {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut push_rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    r.local
+        .borrow_mut()
+        .register_client(id, PushTx::new(tx, Arc::clone(&pending)));
+    let mut client = ClientState {
+        id,
+        ..Default::default()
+    };
+    let _ = run(&mut stream, &r, &mut client, &mut push_rx, &pending).await;
+    // Disconnect: forget watches (possibly on other shards), subscriptions, the output channel.
+    client.multi = None;
+    let _ = r.release_watches(&mut client).await;
+    r.local.borrow_mut().unregister_client(&mut client);
 }
 
-impl Conn {
-    pub fn new(stream: TcpStream) -> Self {
-        Conn {
-            stream,
-            inbuf: BytesMut::new(),
-            out: BytesMut::new(),
-            parser: Parser::new(),
-            state: ClientState::default(),
-            closing: false,
-            eof: false,
-            want_write: false,
-            in_pending: false,
-            in_resume: false,
-            dead: false,
+/// Write the replies gathered so far. The local shard's AOF buffer goes to disk first: a
+/// fast-path command must not be acknowledged before it is logged.
+async fn write_out(stream: &mut TcpStream, r: &Router, out: &mut BytesMut) -> io::Result<()> {
+    r.flush_local();
+    if !out.is_empty() {
+        stream.write_all(out).await?;
+        out.clear();
+        if out.capacity() > SHRINK_ABOVE {
+            *out = BytesMut::new();
+        }
+    }
+    Ok(())
+}
+
+async fn run(
+    stream: &mut TcpStream,
+    r: &Router,
+    client: &mut ClientState,
+    push_rx: &mut mpsc::UnboundedReceiver<Bytes>,
+    pending: &AtomicUsize,
+) -> io::Result<()> {
+    let mut inbuf = BytesMut::with_capacity(READ_CHUNK);
+    let mut out = BytesMut::new();
+    let mut parser = Parser::new();
+    let mut eof = false;
+    loop {
+        // Run every complete command in the buffer.
+        loop {
+            match parser.parse(&mut inbuf) {
+                Ok(Some(argv)) => {
+                    match r.dispatch(client, argv, &mut out).await {
+                        Step::Done => {}
+                        Step::Closed => return Ok(()),
+                        Step::Blocked(mut rx, shard) => {
+                            // Replies before the blocking command go out now; the rest of the
+                            // pipeline waits until it is served, times out or the peer leaves.
+                            write_out(stream, r, &mut out).await?;
+                            loop {
+                                inbuf.reserve(READ_CHUNK);
+                                tokio::select! {
+                                    reply = &mut rx => {
+                                        match reply {
+                                            Ok(b) => out.extend_from_slice(&b),
+                                            Err(_) => return Ok(()),
+                                        }
+                                        break;
+                                    }
+                                    n = stream.read_buf(&mut inbuf) => {
+                                        if !matches!(n, Ok(m) if m > 0) {
+                                            r.cancel_blocked(shard, client.id).await;
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if client.close {
+                        write_out(stream, r, &mut out).await?;
+                        return Ok(());
+                    }
+                    if out.len() >= FLUSH_AT {
+                        write_out(stream, r, &mut out).await?;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    match e {
+                        ProtoError::Invalid(m) => out.error(&format!("ERR Protocol error: {m}")),
+                        ProtoError::TooBig => out.error("ERR Protocol error: invalid bulk length"),
+                    }
+                    write_out(stream, r, &mut out).await?;
+                    return Ok(());
+                }
+            }
+        }
+        write_out(stream, r, &mut out).await?;
+        if eof {
+            return Ok(());
+        }
+        if inbuf.is_empty() && inbuf.capacity() > SHRINK_ABOVE {
+            inbuf = BytesMut::with_capacity(READ_CHUNK);
+        }
+        inbuf.reserve(READ_CHUNK);
+        tokio::select! {
+            n = stream.read_buf(&mut inbuf) => match n {
+                Ok(0) => eof = true,
+                Ok(_) => {}
+                Err(_) => return Ok(()),
+            },
+            msg = push_rx.recv() => {
+                // `None`: the shard dropped this subscriber (output limit).
+                let Some(m) = msg else { return Ok(()) };
+                let mut n = m.len();
+                out.extend_from_slice(&m);
+                while out.len() < FLUSH_AT {
+                    let Ok(m) = push_rx.try_recv() else { break };
+                    n += m.len();
+                    out.extend_from_slice(&m);
+                }
+                write_out(stream, r, &mut out).await?;
+                pending.fetch_sub(n, Ordering::Relaxed);
+            }
         }
     }
 }

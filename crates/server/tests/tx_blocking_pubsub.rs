@@ -156,9 +156,6 @@ fn wait_blocked(c: &mut Client, n: i64) {
 
 #[test]
 fn multi_exec_discard_and_errors() {
-    if common::skip_multi_shard("transactions spanning shards need the EXEC barrier") {
-        return;
-    }
     let srv = common::TestServer::start();
     let mut c = Client::connect(&srv);
     let mut other = Client::connect(&srv);
@@ -386,9 +383,6 @@ fn watch_race_50_clients() {
 
 #[test]
 fn blpop_serves_immediately_or_blocks_until_push() {
-    if common::skip_multi_shard("blocking on keys of several shards") {
-        return;
-    }
     let srv = common::TestServer::start();
     let mut c = Client::connect(&srv);
     let mut p = Client::connect(&srv);
@@ -512,9 +506,6 @@ fn wake_up_happens_after_the_writing_command() {
 
 #[test]
 fn blmove_and_brpoplpush() {
-    if common::skip_multi_shard("BLMOVE between shards") {
-        return;
-    }
     let srv = common::TestServer::start();
     let mut p = Client::connect(&srv);
     let mut c1 = Client::connect(&srv);
@@ -552,9 +543,6 @@ fn blmove_and_brpoplpush() {
 
 #[test]
 fn blmpop_bzpop_bzmpop() {
-    if common::skip_multi_shard("blocking on keys of several shards") {
-        return;
-    }
     let srv = common::TestServer::start();
     let mut p = Client::connect(&srv);
     let mut c = Client::connect(&srv);

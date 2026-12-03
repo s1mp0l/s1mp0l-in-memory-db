@@ -37,16 +37,6 @@ pub fn aof_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Tests of features not available with several shards yet (stage 9 part 2) return early.
-#[allow(dead_code)] // not every test binary has such tests
-pub fn skip_multi_shard(why: &str) -> bool {
-    let n = threads();
-    if n > 1 {
-        eprintln!("skipped with RUDIS_TEST_THREADS={n}: {why}");
-    }
-    n > 1
-}
-
 fn free_port() -> u16 {
     loop {
         let port = TcpListener::bind("127.0.0.1:0")
@@ -68,19 +58,25 @@ impl TestServer {
     }
 
     pub fn start_with(extra: &[String]) -> Self {
+        Self::start_threads(threads(), extra)
+    }
+
+    /// A server with `n` shard threads whatever `RUDIS_TEST_THREADS` says.
+    #[allow(dead_code)] // used directly only by the multi-shard tests
+    pub fn start_threads(n: usize, extra: &[String]) -> Self {
         for _ in 0..5 {
-            if let Some(s) = Self::try_start(extra) {
+            if let Some(s) = Self::try_start(n, extra) {
                 return s;
             }
         }
         panic!("server did not start");
     }
 
-    fn try_start(extra: &[String]) -> Option<Self> {
+    fn try_start(n: usize, extra: &[String]) -> Option<Self> {
         let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
             .args(["--port", &port.to_string()])
-            .args(["--threads", &threads().to_string()])
+            .args(["--threads", &n.to_string()])
             .args(extra)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -395,9 +395,6 @@ fn appendonly_off_writes_nothing() {
 
 #[test]
 fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
-    if common::skip_multi_shard("the transaction spans shards (needs the EXEC barrier)") {
-        return;
-    }
     let dir = Dir::new("multi");
     {
         let srv = dir.start("always");
@@ -438,17 +435,30 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
             ]))
         );
     }
-    let text = String::from_utf8_lossy(&std::fs::read(dir.aof()).unwrap()).into_owned();
+    let text = String::from_utf8_lossy(&dir.read_all()).into_owned();
     let cmds: Vec<&str> = text
         .split("\r\n")
         .filter(|l| !l.starts_with('*') && !l.starts_with('$') && !l.is_empty())
         .collect();
     let joined = cmds.join(" ");
-    assert!(
-        joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),
-        "{joined}"
-    );
-    assert_eq!(joined.matches("MULTI").count(), 1, "{joined}");
+    if common::threads() == 1 {
+        assert!(
+            joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),
+            "{joined}"
+        );
+        assert_eq!(joined.matches("MULTI").count(), 1, "{joined}");
+    } else {
+        // Each shard logs its part of the cross-shard transaction (wrapped in MULTI / EXEC
+        // where that part has more than one command).
+        for part in ["set t1 a", "incr t2", "set single 1", "rpush l x RPOP l"] {
+            assert!(joined.contains(part), "{part}: {joined}");
+        }
+        assert_eq!(
+            joined.matches("MULTI").count(),
+            joined.matches("EXEC").count(),
+            "{joined}"
+        );
+    }
 
     // A crash in the middle of writing a transaction: drop the whole MULTI block.
     let good_len = std::fs::metadata(dir.aof()).unwrap().len();

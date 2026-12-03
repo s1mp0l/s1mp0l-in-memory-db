@@ -196,6 +196,7 @@ pub fn spop(ctx: &mut Ctx, argv: &[Bytes]) {
         s.remove(&m);
         ctx.dirty += 1;
         ctx.db.drop_if_empty(key);
+        ctx.propagate(vec![Bytes::from_static(b"SREM"), key.clone(), m.clone()]);
         return ctx.out.bulk(&m);
     };
     let all = count >= s.len();
@@ -209,6 +210,11 @@ pub fn spop(ctx: &mut Ctx, argv: &[Bytes]) {
         p
     };
     ctx.dirty += picked.len() as u64;
+    if !picked.is_empty() {
+        let mut cmd = vec![Bytes::from_static(b"SREM"), key.clone()];
+        cmd.extend(picked.iter().cloned());
+        ctx.propagate(cmd);
+    }
     if all {
         ctx.db.remove(key);
     }

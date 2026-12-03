@@ -1,5 +1,6 @@
 //! Command table, dispatch and the per-command context.
 
+mod aofcmd;
 mod expire;
 mod hash;
 mod keys;
@@ -49,6 +50,8 @@ pub struct ClientState {
 pub enum Effect {
     /// Empty every database (FLUSHALL).
     FlushAll,
+    /// BGREWRITEAOF: compact the append-only file.
+    RewriteAof,
 }
 
 pub struct Ctx<'a> {
@@ -59,12 +62,26 @@ pub struct Ctx<'a> {
     pub after: &'a mut [Db],
     pub out: &'a mut BytesMut,
     pub client: &'a mut ClientState,
-    #[allow(dead_code)] // used by persistence / replication (later stages)
     pub dirty: u64,
     pub effects: Vec<Effect>,
+    /// Commands to append to the AOF instead of the client's own (relative TTLs, random
+    /// choices and float results are turned into deterministic forms).
+    pub rewrite: Option<Vec<Vec<Bytes>>>,
+}
+
+pub use zset::format_score;
+
+/// Build an argv from byte-string parts.
+pub fn argv_of(parts: &[&[u8]]) -> Vec<Bytes> {
+    parts.iter().map(|p| Bytes::copy_from_slice(p)).collect()
 }
 
 impl Ctx<'_> {
+    /// Append `cmd` to what the AOF records for the current command (replaces the original).
+    pub fn propagate(&mut self, cmd: Vec<Bytes>) {
+        self.rewrite.get_or_insert_with(Vec::new).push(cmd);
+    }
+
     /// A database other than the selected one.
     pub fn other_db(&mut self, idx: usize) -> Option<&mut Db> {
         let cur = self.client.db;
@@ -254,6 +271,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("dbsize", 1, R, NOKEY, keys::dbsize),
     spec("flushdb", -1, W, NOKEY, keys::flushdb),
     spec("flushall", -1, W, NOKEY, keys::flushall),
+    spec("save", 1, A, NOKEY, server::save),
     spec("keys", 2, R, NOKEY, keys::keys),
     spec("scan", -2, R, NOKEY, keys::scan),
     spec("select", 2, CmdFlags::empty(), NOKEY, server::select),
@@ -268,6 +286,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("quit", -1, CmdFlags::empty(), NOKEY, server::quit),
     spec("function", -2, A, NOKEY, server::function),
     spec("hello", -1, CmdFlags::empty(), NOKEY, server::hello),
+    spec("bgrewriteaof", 1, A, NOKEY, aofcmd::bgrewriteaof),
     spec("memory", -2, R, NOKEY, server::memory),
 ];
 
@@ -299,21 +318,80 @@ impl CommandTable {
         self.map.get(std::str::from_utf8(dst).ok()?).copied()
     }
 
-    /// Look up, check arity and run the handler.
-    pub fn execute(&self, ctx: &mut Ctx, argv: &[Bytes]) {
-        let Some(name) = argv.first() else { return };
+    /// Look up, check arity and run the handler. Returns the spec if the handler ran.
+    pub fn execute(&self, ctx: &mut Ctx, argv: &[Bytes]) -> Option<&'static CommandSpec> {
+        let name = argv.first()?;
         let Some(spec) = self.lookup(name) else {
             unknown_command(ctx.out, argv);
-            return;
+            return None;
         };
         let n = argv.len() as i32;
         let arity = spec.arity as i32;
         if (arity > 0 && n != arity) || n < -arity {
             wrong_args(ctx.out, spec.name);
-            return;
+            return None;
         }
         (spec.handler)(ctx, argv);
+        Some(spec)
     }
+}
+
+/// What one executed command left behind for the event loop / AOF.
+pub struct Outcome {
+    /// `None` if the command did not run (unknown, wrong arity).
+    pub spec: Option<&'static CommandSpec>,
+    pub dirty: u64,
+    pub rewrite: Option<Vec<Vec<Bytes>>>,
+}
+
+impl Outcome {
+    /// True if the command changed data and must be appended to the AOF.
+    pub fn is_logged_write(&self) -> bool {
+        self.dirty > 0 && self.spec.is_some_and(|s| s.flags.contains(CmdFlags::WRITE))
+    }
+}
+
+/// Run one command against `dbs` for `client` and apply its effects to the other databases.
+/// Used by the event loop and by the AOF loader (a client without a socket).
+/// `Effect::RewriteAof` is returned to the caller; the others are applied here.
+pub fn run_command(
+    table: &CommandTable,
+    dbs: &mut [Db],
+    client: &mut ClientState,
+    out: &mut BytesMut,
+    argv: &[Bytes],
+) -> (Outcome, Vec<Effect>) {
+    let (before, rest) = dbs.split_at_mut(client.db);
+    let (db, after) = rest.split_first_mut().expect("db index in range");
+    let mut ctx = Ctx {
+        db,
+        before,
+        after,
+        out,
+        client,
+        dirty: 0,
+        effects: Vec::new(),
+        rewrite: None,
+    };
+    let spec = table.execute(&mut ctx, argv);
+    let (dirty, rewrite, effects) = (ctx.dirty, ctx.rewrite.take(), ctx.effects);
+    let mut left = Vec::new();
+    for e in effects {
+        match e {
+            Effect::FlushAll => dbs.iter_mut().for_each(|d| {
+                d.clear();
+            }),
+            e => left.push(e),
+        }
+    }
+    (
+        Outcome {
+            spec,
+            dirty,
+            rewrite,
+        },
+        left,
+    )
 }
 
 pub fn wrong_args(out: &mut BytesMut, name: &str) {
@@ -407,6 +485,7 @@ pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
         client,
         dirty: 0,
         effects: Vec::new(),
+        rewrite: None,
     };
     TABLE.with(|t| t.execute(&mut ctx, &argv));
     String::from_utf8_lossy(&out).into_owned()
@@ -493,5 +572,147 @@ mod index_tests {
         assert_eq!(normalize_index(3, 3), None);
         assert_eq!(normalize_index(-4, 3), None);
         assert_eq!(normalize_index(i64::MIN, 3), None);
+    }
+}
+
+#[cfg(test)]
+mod aof_rewrite_tests {
+    use super::*;
+
+    /// Run a command at time `now`; returns the commands the AOF would record.
+    fn logged(db: &mut Db, args: &[&str]) -> Vec<String> {
+        thread_local! { static TABLE: CommandTable = CommandTable::new(); }
+        let argv: Vec<Bytes> = args
+            .iter()
+            .map(|a| Bytes::copy_from_slice(a.as_bytes()))
+            .collect();
+        let mut client = ClientState::default();
+        let mut out = BytesMut::new();
+        let (o, _) =
+            TABLE.with(|t| run_command(t, std::slice::from_mut(db), &mut client, &mut out, &argv));
+        if !o.is_logged_write() {
+            return vec![];
+        }
+        let strs = |c: &[Bytes]| {
+            c.iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match o.rewrite {
+            Some(v) => v.iter().map(|c| strs(c)).collect(),
+            None => vec![strs(&argv)],
+        }
+    }
+
+    fn db_at(now: u64) -> Db {
+        let mut db = Db::new();
+        db.set_now(now);
+        db
+    }
+
+    #[test]
+    fn relative_ttls_become_absolute() {
+        let mut db = db_at(1_000);
+        assert_eq!(
+            logged(&mut db, &["set", "k", "v", "ex", "100"]),
+            ["SET k v PXAT 101000"]
+        );
+        assert_eq!(
+            logged(&mut db, &["set", "k", "v", "px", "5"]),
+            ["SET k v PXAT 1005"]
+        );
+        assert_eq!(
+            logged(&mut db, &["set", "k", "v", "keepttl"]),
+            ["SET k v KEEPTTL"]
+        );
+        assert_eq!(
+            logged(&mut db, &["set", "k", "w", "nx"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            logged(&mut db, &["set", "k", "w", "xx", "get"]),
+            ["SET k w"]
+        );
+        assert_eq!(
+            logged(&mut db, &["setex", "k", "10", "v"]),
+            ["SET k v PXAT 11000"]
+        );
+        assert_eq!(
+            logged(&mut db, &["psetex", "k", "10", "v"]),
+            ["SET k v PXAT 1010"]
+        );
+        assert_eq!(
+            logged(&mut db, &["expire", "k", "100"]),
+            ["PEXPIREAT k 101000"]
+        );
+        assert_eq!(
+            logged(&mut db, &["pexpire", "k", "7"]),
+            ["PEXPIREAT k 1007"]
+        );
+        assert_eq!(
+            logged(&mut db, &["expireat", "k", "5000"]),
+            ["PEXPIREAT k 5000000"]
+        );
+        assert_eq!(
+            logged(&mut db, &["getex", "k", "ex", "2"]),
+            ["PEXPIREAT k 3000"]
+        );
+        assert_eq!(logged(&mut db, &["getex", "k", "persist"]), ["PERSIST k"]);
+        assert_eq!(
+            logged(&mut db, &["getex", "k", "persist"]),
+            Vec::<String>::new()
+        );
+        // A TTL in the past deletes the key: log DEL.
+        assert_eq!(logged(&mut db, &["expireat", "k", "1"]), ["DEL k"]);
+        assert_eq!(logged(&mut db, &["set", "k", "v", "pxat", "5"]), ["DEL k"]);
+    }
+
+    #[test]
+    fn random_and_float_commands_are_made_deterministic() {
+        let mut db = db_at(0);
+        logged(&mut db, &["sadd", "s", "a", "b", "c"]);
+        let one = logged(&mut db, &["spop", "s"]);
+        assert!(
+            one[0].starts_with("SREM s ") && one[0].len() == 8,
+            "{one:?}"
+        );
+        let two = logged(&mut db, &["spop", "s", "5"]);
+        assert!(
+            two[0].starts_with("SREM s ") && two[0].split(' ').count() == 4,
+            "{two:?}"
+        );
+        assert_eq!(logged(&mut db, &["spop", "s"]), Vec::<String>::new());
+        assert_eq!(
+            logged(&mut db, &["incrbyfloat", "f", "0.1"]),
+            ["SET f 0.1 KEEPTTL"]
+        );
+        assert_eq!(
+            logged(&mut db, &["incrbyfloat", "f", "0.2"]),
+            ["SET f 0.3 KEEPTTL"]
+        );
+        assert_eq!(
+            logged(&mut db, &["hincrbyfloat", "h", "x", "1.5"]),
+            ["HSET h x 1.5"]
+        );
+    }
+
+    #[test]
+    fn deterministic_commands_and_noops() {
+        let mut db = db_at(0);
+        assert_eq!(logged(&mut db, &["RPUSH", "l", "a", "b"]), ["RPUSH l a b"]);
+        assert_eq!(
+            logged(&mut db, &["LMOVE", "l", "l2", "left", "right"]),
+            ["LMOVE l l2 left right"]
+        );
+        assert_eq!(logged(&mut db, &["ZADD", "z", "1", "m"]), ["ZADD z 1 m"]);
+        assert_eq!(logged(&mut db, &["ZPOPMIN", "z"]), ["ZPOPMIN z"]);
+        assert_eq!(
+            logged(&mut db, &["srem", "none", "x"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(logged(&mut db, &["get", "l"]), Vec::<String>::new());
+        assert_eq!(logged(&mut db, &["del", "none"]), Vec::<String>::new());
+        assert_eq!(logged(&mut db, &["FLUSHALL"]), ["FLUSHALL"]); // even when empty
     }
 }

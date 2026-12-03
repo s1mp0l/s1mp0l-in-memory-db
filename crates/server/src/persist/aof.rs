@@ -1,0 +1,413 @@
+//! Append-only file: every data-changing command is appended in RESP form; at startup the
+//! file is replayed through the normal command dispatch; BGREWRITEAOF compacts it.
+
+use super::bg::{Bg, Task};
+use super::snapshot::atomic_write;
+use crate::clock::Clock;
+use crate::cmd::{ClientState, CommandTable, format_score, run_command};
+use crate::db::{Db, SetRepr, Value};
+use bytes::{Bytes, BytesMut};
+use resp::Parser;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Elements per command when a collection is written by the rewrite.
+const REWRITE_BATCH: usize = 64;
+const LOAD_CHUNK: usize = 1024 * 1024;
+const FSYNC_PERIOD: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsyncPolicy {
+    Always,
+    EverySec,
+    No,
+}
+
+#[derive(Debug, Clone)]
+pub struct AofConfig {
+    pub enabled: bool,
+    pub filename: String,
+    pub fsync: FsyncPolicy,
+    pub dir: PathBuf,
+}
+
+impl Default for AofConfig {
+    fn default() -> Self {
+        AofConfig {
+            enabled: false,
+            filename: "appendonly.aof".into(),
+            fsync: FsyncPolicy::EverySec,
+            dir: PathBuf::from("."),
+        }
+    }
+}
+
+impl AofConfig {
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(&self.filename)
+    }
+
+    /// Build the config from `--appendonly`, `--appendfilename`, `--appendfsync`, `--dir`
+    /// (`arg` returns the value of an option, if given).
+    pub fn from_args(arg: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut c = AofConfig::default();
+        if let Some(v) = arg("appendonly") {
+            c.enabled = match v.to_ascii_lowercase().as_str() {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("--appendonly: expected yes or no, got '{v}'")),
+            };
+        }
+        if let Some(v) = arg("appendfilename") {
+            c.filename = v;
+        }
+        if let Some(v) = arg("appendfsync") {
+            c.fsync = match v.to_ascii_lowercase().as_str() {
+                "always" => FsyncPolicy::Always,
+                "everysec" => FsyncPolicy::EverySec,
+                "no" => FsyncPolicy::No,
+                _ => {
+                    return Err(format!(
+                        "--appendfsync: expected always, everysec or no, got '{v}'"
+                    ));
+                }
+            };
+        }
+        if let Some(v) = arg("dir") {
+            c.dir = v.into();
+        }
+        Ok(c)
+    }
+}
+
+/// Append one command in RESP form.
+pub fn encode_command<A: AsRef<[u8]>>(buf: &mut Vec<u8>, argv: &[A]) {
+    buf.push(b'*');
+    buf.extend_from_slice(argv.len().to_string().as_bytes());
+    buf.extend_from_slice(b"\r\n");
+    for a in argv {
+        let a = a.as_ref();
+        buf.push(b'$');
+        buf.extend_from_slice(a.len().to_string().as_bytes());
+        buf.extend_from_slice(b"\r\n");
+        buf.extend_from_slice(a);
+        buf.extend_from_slice(b"\r\n");
+    }
+}
+
+pub struct Aof {
+    cfg: AofConfig,
+    file: Arc<File>,
+    buf: Vec<u8>,
+    /// Database last selected in the file (`None`: the next command needs a `SELECT`).
+    cur_db: Option<usize>,
+    unsynced: bool,
+    last_sync: Instant,
+    bg: Bg,
+}
+
+pub struct RewriteStats {
+    pub keys: u64,
+    pub bytes: u64,
+    pub elapsed: Duration,
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// A failed append means acknowledged writes would not be durable: do not keep running.
+fn fatal(what: &str, e: &io::Error) -> ! {
+    eprintln!("rudis: FATAL: AOF {what} failed: {e}");
+    std::process::exit(1);
+}
+
+impl Aof {
+    pub fn open(cfg: AofConfig) -> io::Result<Aof> {
+        std::fs::create_dir_all(&cfg.dir)?;
+        let file = open_append(&cfg.path())?;
+        Ok(Aof {
+            cfg,
+            file: Arc::new(file),
+            buf: Vec::new(),
+            cur_db: None,
+            unsynced: false,
+            last_sync: Instant::now(),
+            bg: Bg::spawn(),
+        })
+    }
+
+    /// Queue one command executed in database `db`.
+    pub fn feed<A: AsRef<[u8]>>(&mut self, db: usize, argv: &[A]) {
+        if self.cur_db != Some(db) {
+            encode_command(&mut self.buf, &[&b"SELECT"[..], db.to_string().as_bytes()]);
+            self.cur_db = Some(db);
+        }
+        encode_command(&mut self.buf, argv);
+    }
+
+    /// Write the queued commands to the file (and fsync for `always`). Called before the
+    /// replies of the loop iteration are sent.
+    pub fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        if let Err(e) = (&*self.file).write_all(&self.buf) {
+            fatal("write", &e);
+        }
+        self.buf.clear();
+        if self.buf.capacity() > 4 * 1024 * 1024 {
+            self.buf = Vec::new();
+        }
+        match self.cfg.fsync {
+            FsyncPolicy::Always => {
+                if let Err(e) = self.file.sync_data() {
+                    fatal("fsync", &e);
+                }
+            }
+            FsyncPolicy::EverySec => self.unsynced = true,
+            FsyncPolicy::No => {}
+        }
+        self.tick();
+    }
+
+    /// Hand a pending fsync to the background thread, at most once per second.
+    pub fn tick(&mut self) {
+        if self.unsynced && self.last_sync.elapsed() >= FSYNC_PERIOD {
+            self.unsynced = false;
+            self.last_sync = Instant::now();
+            self.bg.submit(Task::Fsync(Arc::clone(&self.file)));
+        }
+    }
+
+    /// BGREWRITEAOF, simple version: the caller (the event loop) is paused while this runs.
+    /// Writes the minimal command set that rebuilds `dbs` to a temp file, then atomically
+    /// replaces the AOF and switches the live handle to it.
+    pub fn rewrite(&mut self, dbs: &[Db]) -> io::Result<RewriteStats> {
+        let start = Instant::now();
+        let path = self.cfg.path();
+        let mut keys = 0;
+        let mut bytes = 0;
+        atomic_write(&path, |w| {
+            let mut scratch = Vec::new();
+            for (i, db) in dbs.iter().enumerate() {
+                let mut selected = false;
+                for (k, e) in db.live_entries() {
+                    if !selected {
+                        encode_command(&mut scratch, &[&b"SELECT"[..], i.to_string().as_bytes()]);
+                        selected = true;
+                    }
+                    keys += 1;
+                    rewrite_entry(&mut scratch, k, &e.value, e.expire_at);
+                    if scratch.len() >= 64 * 1024 {
+                        bytes += scratch.len() as u64;
+                        w.write_all(&scratch)?;
+                        scratch.clear();
+                    }
+                }
+            }
+            bytes += scratch.len() as u64;
+            w.write_all(&scratch)
+        })?;
+        // Everything queued so far is already part of the rewritten file.
+        self.buf.clear();
+        self.cur_db = None;
+        self.file = Arc::new(open_append(&path)?);
+        self.unsynced = false;
+        Ok(RewriteStats {
+            keys,
+            bytes,
+            elapsed: start.elapsed(),
+        })
+    }
+}
+
+/// The commands that recreate one key (with its TTL as an absolute time).
+fn rewrite_entry(out: &mut Vec<u8>, key: &Bytes, value: &Value, expire_at: Option<u64>) {
+    fn batches<T>(
+        out: &mut Vec<u8>,
+        head: &[&[u8]],
+        items: impl Iterator<Item = T>,
+        mut push: impl FnMut(&mut Vec<Vec<u8>>, T),
+    ) {
+        let mut args: Vec<Vec<u8>> = Vec::new();
+        let flush = |out: &mut Vec<u8>, args: &mut Vec<Vec<u8>>| {
+            let mut argv: Vec<&[u8]> = head.to_vec();
+            argv.extend(args.iter().map(|a| a.as_slice()));
+            encode_command(out, &argv);
+            args.clear();
+        };
+        let mut n = 0;
+        for it in items {
+            push(&mut args, it);
+            n += 1;
+            if n == REWRITE_BATCH {
+                flush(out, &mut args);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            flush(out, &mut args);
+        }
+    }
+    match value {
+        Value::Str(s) => {
+            let mut argv: Vec<&[u8]> = vec![b"SET", key, s];
+            let when = expire_at.map(|t| t.to_string());
+            if let Some(w) = &when {
+                argv.push(b"PXAT");
+                argv.push(w.as_bytes());
+            }
+            encode_command(out, &argv);
+            return;
+        }
+        Value::List(l) => batches(out, &[b"RPUSH", key], l.iter(), |a, v| a.push(v.to_vec())),
+        Value::Hash(h) => batches(out, &[b"HSET", key], h.iter(), |a, (f, v)| {
+            a.push(f.to_vec());
+            a.push(v.to_vec());
+        }),
+        Value::Set(SetRepr::Int(s)) => batches(out, &[b"SADD", key], s.iter(), |a, v| {
+            a.push(v.to_string().into_bytes())
+        }),
+        Value::Set(SetRepr::Hash(s)) => {
+            batches(out, &[b"SADD", key], s.iter(), |a, v| a.push(v.to_vec()))
+        }
+        Value::ZSet(z) => batches(out, &[b"ZADD", key], z.iter(), |a, (m, s)| {
+            a.push(format_score(s).into_bytes());
+            a.push(m.to_vec());
+        }),
+    }
+    if let Some(t) = expire_at {
+        encode_command(out, &[&b"PEXPIREAT"[..], key, t.to_string().as_bytes()]);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadStats {
+    pub commands: u64,
+    /// Bytes cut off the end of the file (a write torn by a crash).
+    pub truncated: u64,
+}
+
+/// Replay the AOF at `path` into `dbs` through the normal command dispatch, using a client
+/// without a socket (nothing is appended to the AOF meanwhile). A torn tail is cut off; any
+/// other damage is an error.
+pub fn load(
+    path: &Path,
+    dbs: &mut [Db],
+    table: &CommandTable,
+    clock: &dyn Clock,
+) -> Result<LoadStats, String> {
+    let mut stats = LoadStats::default();
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stats),
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
+    let io_err = |e: io::Error| format!("cannot read {}: {e}", path.display());
+    let mut parser = Parser::new();
+    let mut buf = BytesMut::new();
+    let mut client = ClientState::default();
+    let mut out = BytesMut::new();
+    let mut chunk = vec![0u8; LOAD_CHUNK];
+    let mut total_read = 0u64;
+    let mut valid = 0u64;
+    set_now(dbs, clock);
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_err(e)),
+        };
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        buf.extend_from_slice(&chunk[..n]);
+        loop {
+            match parser.parse(&mut buf) {
+                Ok(Some(argv)) => {
+                    valid = total_read - buf.len() as u64;
+                    stats.commands += 1;
+                    if stats.commands % 4096 == 0 {
+                        set_now(dbs, clock);
+                    }
+                    out.clear();
+                    run_command(table, dbs, &mut client, &mut out, &argv);
+                    if out.first() == Some(&b'-') {
+                        return Err(format!(
+                            "{}: corrupted append-only file: command #{} ({}) ending at byte {} failed: {}. Fix or remove the file (redis-check-aof style repair is not implemented).",
+                            path.display(),
+                            stats.commands,
+                            String::from_utf8_lossy(&argv[0]),
+                            valid,
+                            String::from_utf8_lossy(&out).trim_end()
+                        ));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(format!(
+                        "{}: corrupted append-only file: protocol error after byte {valid} ({e:?}) in the middle of the file",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    if valid < total_read {
+        stats.truncated = total_read - valid;
+        eprintln!(
+            "rudis: WARNING: {} ends with an incomplete command; truncating {} trailing bytes (kept {valid})",
+            path.display(),
+            stats.truncated
+        );
+        file.set_len(valid).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+    }
+    Ok(stats)
+}
+
+fn set_now(dbs: &mut [Db], clock: &dyn Clock) {
+    let now = clock.now_ms();
+    dbs.iter_mut().for_each(|d| d.set_now(now));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arg(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn config_parsing() {
+        let c = AofConfig::from_args(arg(&[
+            ("appendonly", "yes"),
+            ("appendfsync", "always"),
+            ("dir", "/tmp/x"),
+        ]))
+        .unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.fsync, FsyncPolicy::Always);
+        assert_eq!(c.path(), PathBuf::from("/tmp/x/appendonly.aof"));
+        assert!(AofConfig::from_args(arg(&[("appendfsync", "sometimes")])).is_err());
+        assert!(!AofConfig::from_args(arg(&[])).unwrap().enabled);
+    }
+
+    #[test]
+    fn resp_encoding() {
+        let mut v = Vec::new();
+        encode_command(&mut v, &[&b"SET"[..], b"k", b"v\r\n"]);
+        assert_eq!(v, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\nv\r\n\r\n");
+    }
+}

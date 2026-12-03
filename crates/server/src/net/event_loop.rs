@@ -1,7 +1,8 @@
 use super::conn::Conn;
 use crate::clock::{Clock, SystemClock};
-use crate::cmd::{CommandTable, Ctx, Effect};
+use crate::cmd::{CommandTable, Effect, run_command};
 use crate::db::{Db, NUM_DBS};
+use crate::persist::aof::{self, Aof, AofConfig};
 use bytes::{Buf, BytesMut};
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token};
@@ -45,6 +46,8 @@ pub struct EventLoop {
     pending_writes: Vec<usize>,
     resume: Vec<usize>,
     to_close: Vec<usize>,
+    aof: Option<Aof>,
+    want_rewrite: bool,
 }
 
 pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -80,7 +83,59 @@ impl EventLoop {
             pending_writes: Vec::new(),
             resume: Vec::new(),
             to_close: Vec::new(),
+            aof: None,
+            want_rewrite: false,
         })
+    }
+
+    /// All databases (startup loading).
+    pub fn dbs_mut(&mut self) -> &mut [Db] {
+        &mut self.dbs
+    }
+
+    /// Replay the AOF into the databases (startup, before `enable_aof`).
+    pub fn load_aof(&mut self, cfg: &AofConfig) -> Result<aof::LoadStats, String> {
+        aof::load(&cfg.path(), &mut self.dbs, &self.table, &*self.clock)
+    }
+
+    /// Start appending to the AOF.
+    pub fn enable_aof(&mut self, cfg: AofConfig) -> io::Result<()> {
+        self.aof = Some(Aof::open(cfg)?);
+        self.dbs.iter_mut().for_each(|d| d.log_expired = true);
+        Ok(())
+    }
+
+    /// Turn keys deleted by expiry into `DEL` records.
+    fn log_expired(&mut self) {
+        let Some(aof) = &mut self.aof else { return };
+        for (i, db) in self.dbs.iter_mut().enumerate() {
+            for k in db.expired_log.drain(..) {
+                aof.feed(i, &[&b"DEL"[..], &k]);
+            }
+        }
+    }
+
+    /// Write the AOF buffer out; replies must not be sent before this returns.
+    fn flush_aof(&mut self) {
+        if let Some(aof) = &mut self.aof {
+            aof.flush();
+        }
+    }
+
+    pub fn rewrite_aof(&mut self) {
+        let Some(aof) = &mut self.aof else {
+            eprintln!("rudis: BGREWRITEAOF ignored: appendonly is off");
+            return;
+        };
+        match aof.rewrite(&self.dbs) {
+            Ok(s) => eprintln!(
+                "rudis: AOF rewrite done: {} keys, {} bytes, paused {:.1} ms",
+                s.keys,
+                s.bytes,
+                s.elapsed.as_secs_f64() * 1000.0
+            ),
+            Err(e) => eprintln!("rudis: AOF rewrite failed: {e}"),
+        }
     }
 
     pub fn run(&mut self, stop: &Arc<AtomicBool>) -> io::Result<()> {
@@ -130,6 +185,10 @@ impl EventLoop {
                     self.drive(key, true);
                 }
             }
+            if std::mem::take(&mut self.want_rewrite) {
+                self.rewrite_aof();
+            }
+            self.flush_aof();
             self.flush_pending();
             self.close_dead();
             if self.last_cron.elapsed() >= CRON_INTERVAL {
@@ -166,6 +225,11 @@ impl EventLoop {
                 break;
             }
             db.active_expire(deadline);
+        }
+        self.log_expired();
+        self.flush_aof();
+        if let Some(aof) = &mut self.aof {
+            aof.tick();
         }
     }
 
@@ -259,23 +323,26 @@ impl EventLoop {
             match c.parser.parse(&mut c.inbuf) {
                 Ok(Some(argv)) => {
                     n_cmds += 1;
-                    let (before, rest) = self.dbs.split_at_mut(c.state.db);
-                    let (db, after) = rest.split_first_mut().expect("db index in range");
-                    let mut ctx = Ctx {
-                        db,
-                        before,
-                        after,
-                        out: &mut c.out,
-                        client: &mut c.state,
-                        dirty: 0,
-                        effects: Vec::new(),
-                    };
-                    self.table.execute(&mut ctx, &argv);
-                    for e in ctx.effects {
+                    let (outcome, effects) =
+                        run_command(&self.table, &mut self.dbs, &mut c.state, &mut c.out, &argv);
+                    if let Some(aof) = &mut self.aof {
+                        // Lazily expired keys were deleted before the command's own change.
+                        for (i, db) in self.dbs.iter_mut().enumerate() {
+                            for k in db.expired_log.drain(..) {
+                                aof.feed(i, &[&b"DEL"[..], &k]);
+                            }
+                        }
+                        if outcome.is_logged_write() {
+                            match &outcome.rewrite {
+                                Some(cmds) => cmds.iter().for_each(|cmd| aof.feed(c.state.db, cmd)),
+                                None => aof.feed(c.state.db, &argv),
+                            }
+                        }
+                    }
+                    for e in effects {
                         match e {
-                            Effect::FlushAll => self.dbs.iter_mut().for_each(|d| {
-                                d.clear();
-                            }),
+                            Effect::RewriteAof => self.want_rewrite = true,
+                            Effect::FlushAll => {}
                         }
                     }
                     if c.state.close {

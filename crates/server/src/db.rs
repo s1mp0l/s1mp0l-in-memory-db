@@ -107,10 +107,10 @@ impl Value {
     }
 }
 
-struct Entry {
-    value: Value,
+pub struct Entry {
+    pub value: Value,
     /// Absolute expiry time in unix milliseconds; the key is expired once `now > expire_at`.
-    expire_at: Option<u64>,
+    pub expire_at: Option<u64>,
 }
 
 /// Number of keys sampled per round of the active expire cycle.
@@ -124,6 +124,10 @@ pub struct Db {
     expires: Dict<Bytes, ()>,
     /// Time seen by every command of the current loop iteration.
     now: u64,
+    /// When set, keys deleted by lazy or active expiry are recorded in `expired_log`
+    /// (the AOF turns them into `DEL`).
+    pub log_expired: bool,
+    pub expired_log: Vec<Bytes>,
 }
 
 impl Default for Db {
@@ -138,6 +142,8 @@ impl Db {
             dict: Dict::new(),
             expires: Dict::new(),
             now: 0,
+            log_expired: false,
+            expired_log: Vec::new(),
         }
     }
 
@@ -158,11 +164,19 @@ impl Db {
         if !self.expires.is_empty() {
             let expired = self.dict.peek(key).is_some_and(|e| self.is_expired(e));
             if expired {
-                self.remove(key);
+                self.expire_remove(key);
                 return None;
             }
         }
         self.dict.get_mut(key)
+    }
+
+    /// Delete a key found expired, remembering it for the AOF.
+    fn expire_remove(&mut self, key: &[u8]) {
+        self.remove(key);
+        if self.log_expired {
+            self.expired_log.push(Bytes::copy_from_slice(key));
+        }
     }
 
     pub fn lookup_read(&mut self, key: &[u8]) -> Option<&Value> {
@@ -309,6 +323,17 @@ impl Db {
         })
     }
 
+    /// Every entry that is not expired yet (at the loop time `now`), in no particular order.
+    pub fn live_entries(&self) -> impl Iterator<Item = (&Bytes, &Entry)> {
+        self.dict.iter().filter(|(_, e)| !self.is_expired(e))
+    }
+
+    /// Every entry, expired or not (exact snapshot comparison in tests).
+    #[cfg(test)]
+    pub fn all_entries(&self) -> impl Iterator<Item = (&Bytes, &Entry)> {
+        self.dict.iter()
+    }
+
     pub fn random_key(&mut self) -> Option<Bytes> {
         // Expired picks are deleted and retried (bounded).
         for _ in 0..100 {
@@ -317,7 +342,7 @@ impl Db {
             if !self.is_expired(e) {
                 return Some(k);
             }
-            self.remove(&k);
+            self.expire_remove(&k);
         }
         None
     }
@@ -346,7 +371,7 @@ impl Db {
                 };
                 let k = k.clone();
                 if self.dict.peek(&k).is_none_or(|e| self.is_expired(e)) {
-                    self.remove(&k);
+                    self.expire_remove(&k);
                     expired += 1;
                 }
             }

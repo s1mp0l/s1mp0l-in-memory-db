@@ -1,0 +1,380 @@
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[derive(Debug, PartialEq, Clone)]
+enum R {
+    Simple(String),
+    Err(String),
+    Int(i64),
+    Bulk(Option<Vec<u8>>),
+    Arr(Option<Vec<R>>),
+}
+
+struct Client(BufReader<TcpStream>);
+
+impl Client {
+    fn connect(srv: &common::TestServer) -> Client {
+        let s = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        Client(BufReader::new(s))
+    }
+
+    fn line(&mut self) -> String {
+        let mut l = String::new();
+        self.0.read_line(&mut l).unwrap();
+        assert!(l.ends_with("\r\n"), "bad line {l:?}");
+        l.truncate(l.len() - 2);
+        l
+    }
+
+    fn read(&mut self) -> R {
+        let l = self.line();
+        let (t, rest) = l.split_at(1);
+        match t {
+            "+" => R::Simple(rest.into()),
+            "-" => R::Err(rest.into()),
+            ":" => R::Int(rest.parse().unwrap()),
+            "$" => {
+                let n: i64 = rest.parse().unwrap();
+                if n < 0 {
+                    return R::Bulk(None);
+                }
+                let mut buf = vec![0; n as usize + 2];
+                std::io::Read::read_exact(&mut self.0, &mut buf).unwrap();
+                buf.truncate(n as usize);
+                R::Bulk(Some(buf))
+            }
+            "*" => {
+                let n: i64 = rest.parse().unwrap();
+                if n < 0 {
+                    return R::Arr(None);
+                }
+                R::Arr(Some((0..n).map(|_| self.read()).collect()))
+            }
+            _ => panic!("bad reply {l:?}"),
+        }
+    }
+
+    fn cmd(&mut self, args: &[&str]) -> R {
+        let mut v = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            v.extend(format!("${}\r\n", a.len()).bytes());
+            v.extend_from_slice(a.as_bytes());
+            v.extend(b"\r\n");
+        }
+        self.0.get_mut().write_all(&v).unwrap();
+        self.read()
+    }
+
+    fn ok(&mut self, args: &[&str]) {
+        let r = self.cmd(args);
+        assert!(!matches!(r, R::Err(_)), "{args:?} -> {r:?}");
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!("rudis-aof-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+    fn aof(&self) -> PathBuf {
+        self.0.join("appendonly.aof")
+    }
+    fn args(&self, fsync: &str) -> Vec<String> {
+        vec![
+            "--appendonly".into(),
+            "yes".into(),
+            "--appendfsync".into(),
+            fsync.into(),
+            "--dir".into(),
+            self.0.to_str().unwrap().into(),
+        ]
+    }
+    fn start(&self, fsync: &str) -> common::TestServer {
+        common::TestServer::start_with(&self.args(fsync))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sorted_pairs(r: R) -> Vec<String> {
+    let R::Arr(Some(v)) = r else {
+        panic!("not an array: {r:?}")
+    };
+    let mut out: Vec<String> = v
+        .into_iter()
+        .map(|x| match x {
+            R::Bulk(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Full logical dump of databases 0..4: type, content and absolute expiry of every key.
+fn dump(c: &mut Client) -> Vec<String> {
+    let mut all = Vec::new();
+    for db in 0..4 {
+        c.ok(&["select", &db.to_string()]);
+        for k in sorted_pairs(c.cmd(&["keys", "*"])) {
+            let R::Simple(t) = c.cmd(&["type", &k]) else {
+                panic!()
+            };
+            let body = match t.as_str() {
+                "string" => format!("{:?}", c.cmd(&["get", &k])),
+                "list" => format!("{:?}", c.cmd(&["lrange", &k, "0", "-1"])),
+                "hash" => format!("{:?}", sorted_pairs(c.cmd(&["hgetall", &k]))),
+                "set" => format!("{:?}", sorted_pairs(c.cmd(&["smembers", &k]))),
+                "zset" => format!("{:?}", c.cmd(&["zrange", &k, "0", "-1", "withscores"])),
+                _ => panic!("type {t}"),
+            };
+            let exp = c.cmd(&["pexpiretime", &k]);
+            all.push(format!("{db} {k} {t} {body} {exp:?}"));
+        }
+    }
+    c.ok(&["select", "0"]);
+    all.sort();
+    all
+}
+
+fn populate(c: &mut Client) {
+    for i in 0..200 {
+        c.ok(&["set", &format!("s{i}"), &format!("v{i}")]);
+    }
+    c.ok(&["set", "ttl", "x", "ex", "1000"]);
+    c.ok(&["set", "ttl2", "x", "px", "900000"]);
+    c.ok(&["setex", "ttl3", "500", "y"]);
+    c.ok(&["set", "n", "10"]);
+    c.ok(&["incr", "n"]);
+    c.ok(&["incrbyfloat", "f", "0.1"]);
+    c.ok(&["incrbyfloat", "f", "0.2"]);
+    c.ok(&["rpush", "l", "a", "b", "c"]);
+    c.ok(&["lpush", "l", "z"]);
+    c.ok(&["lpop", "l"]);
+    c.ok(&["hset", "h", "a", "1", "b", "2"]);
+    c.ok(&["hincrbyfloat", "h", "c", "1.5"]);
+    c.ok(&["sadd", "set", "1", "2", "3", "4", "5", "6"]);
+    c.ok(&["spop", "set", "2"]);
+    c.ok(&["spop", "set"]);
+    c.ok(&["zadd", "z", "1", "a", "2.5", "b", "-3", "c"]);
+    c.ok(&["zincrby", "z", "1", "a"]);
+    c.ok(&["zpopmin", "z"]);
+    c.ok(&["expire", "l", "1000"]);
+    c.ok(&["rpush", "big", "x"]);
+    for i in 0..300 {
+        c.ok(&["sadd", "bigset", &format!("m{i}")]);
+        c.ok(&["rpush", "big", &format!("e{i}")]);
+        c.ok(&["zadd", "bigz", &i.to_string(), &format!("m{i}")]);
+        c.ok(&["hset", "bigh", &format!("f{i}"), &format!("v{i}")]);
+    }
+    c.ok(&["pexpire", "bigz", "800000"]);
+    c.ok(&["select", "2"]);
+    c.ok(&["set", "other", "db2"]);
+    c.ok(&["set", "gone", "1"]);
+    c.ok(&["del", "gone"]);
+    c.ok(&["set", "moved", "1"]);
+    c.ok(&["move", "moved", "3"]);
+    c.ok(&["copy", "other", "copied", "db", "1"]);
+    c.ok(&["rename", "other", "renamed"]);
+    c.ok(&["select", "1"]);
+    c.ok(&["set", "tmp", "x"]);
+    c.ok(&["flushdb"]);
+    c.ok(&["set", "after-flush", "1"]);
+    c.ok(&["select", "0"]);
+}
+
+#[test]
+fn state_survives_kill9() {
+    let dir = Dir::new("kill9");
+    let before = {
+        let srv = dir.start("everysec");
+        let mut c = Client::connect(&srv);
+        populate(&mut c);
+        dump(&mut c)
+    }; // server killed (SIGKILL) here
+    assert!(before.len() > 200);
+    let srv = dir.start("everysec");
+    let mut c = Client::connect(&srv);
+    assert_eq!(dump(&mut c), before);
+    // Keeps appending after the restart.
+    c.ok(&["set", "post", "restart"]);
+    drop(c);
+    drop(srv);
+    let srv = dir.start("everysec");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["get", "post"]), R::Bulk(Some(b"restart".to_vec())));
+}
+
+#[test]
+fn torn_tail_is_truncated() {
+    let dir = Dir::new("torn");
+    {
+        let srv = dir.start("always");
+        let mut c = Client::connect(&srv);
+        c.ok(&["set", "a", "1"]);
+        c.ok(&["set", "b", "2"]);
+    }
+    let good_len = std::fs::metadata(dir.aof()).unwrap().len();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.aof())
+        .unwrap();
+    f.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$5\r\nhel")
+        .unwrap();
+    drop(f);
+    let srv = dir.start("always");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["get", "b"]), R::Bulk(Some(b"2".to_vec())));
+    assert_eq!(c.cmd(&["get", "c"]), R::Bulk(None));
+    assert_eq!(std::fs::metadata(dir.aof()).unwrap().len(), good_len);
+    c.ok(&["set", "c", "3"]);
+    drop(c);
+    drop(srv);
+    let srv = dir.start("always");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["get", "c"]), R::Bulk(Some(b"3".to_vec())));
+    assert_eq!(c.cmd(&["dbsize"]), R::Int(3));
+}
+
+#[test]
+fn corruption_in_the_middle_stops_startup() {
+    let dir = Dir::new("corrupt");
+    std::fs::write(
+        dir.aof(),
+        b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$3\r\nBAD\r\n$1\r\nx\r\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_server"))
+        .args(["--port", "0"])
+        .args(dir.args("no"))
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("corrupted append-only file"), "{err}");
+    assert!(err.contains("BAD"), "{err}");
+    // The file is left untouched for inspection.
+    assert!(std::fs::metadata(dir.aof()).unwrap().len() > 50);
+}
+
+fn size(p: &Path) -> u64 {
+    std::fs::metadata(p).unwrap().len()
+}
+
+#[test]
+fn bgrewriteaof_shrinks_and_preserves_state() {
+    let dir = Dir::new("rewrite");
+    let srv = dir.start("everysec");
+    let mut c = Client::connect(&srv);
+    populate(&mut c);
+    // Churn: overwrites make the log much bigger than the data.
+    for round in 0..20 {
+        for i in 0..100 {
+            c.ok(&["set", &format!("s{i}"), &format!("round{round}")]);
+        }
+        c.ok(&["incr", "counter"]);
+    }
+    let before = dump(&mut c);
+    let big = size(&dir.aof());
+    assert!(matches!(c.cmd(&["bgrewriteaof"]), R::Simple(_)));
+    assert_eq!(c.cmd(&["ping"]), R::Simple("PONG".into()));
+    let small = size(&dir.aof());
+    assert!(small < big / 2, "{small} !< {big}/2");
+    assert_eq!(dump(&mut c), before);
+    // Writes after the rewrite go to the new file.
+    c.ok(&["set", "after", "rewrite"]);
+    c.ok(&["select", "3"]);
+    c.ok(&["set", "after3", "rewrite"]);
+    c.ok(&["select", "0"]);
+    let expected = dump(&mut c);
+    drop(c);
+    drop(srv);
+    let srv = dir.start("everysec");
+    let mut c = Client::connect(&srv);
+    assert_eq!(dump(&mut c), expected);
+}
+
+#[test]
+fn appendfsync_always_loses_no_acknowledged_write() {
+    let dir = Dir::new("always");
+    let srv = dir.start("always");
+    let port = srv.port;
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let mut c = Client(BufReader::new(s));
+                for i in 0..500 {
+                    let k = format!("k{t}-{i}");
+                    assert_eq!(c.cmd(&["set", &k, &k]), R::Simple("OK".into()));
+                    c.cmd(&["incr", &format!("cnt{t}")]);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    drop(srv); // kill -9
+    let srv = dir.start("always");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["dbsize"]), R::Int(4 * 500 + 4));
+    for t in 0..4 {
+        for i in 0..500 {
+            let k = format!("k{t}-{i}");
+            assert_eq!(c.cmd(&["get", &k]), R::Bulk(Some(k.clone().into_bytes())));
+        }
+        assert_eq!(
+            c.cmd(&["get", &format!("cnt{t}")]),
+            R::Bulk(Some(b"500".to_vec()))
+        );
+    }
+}
+
+#[test]
+fn expiry_is_logged_as_del() {
+    let dir = Dir::new("expire");
+    {
+        let srv = dir.start("always");
+        let mut c = Client::connect(&srv);
+        c.ok(&["set", "short", "x", "px", "100"]);
+        c.ok(&["set", "lazy", "x", "px", "100"]);
+        c.ok(&["set", "long", "x", "ex", "1000"]);
+        std::thread::sleep(Duration::from_millis(400));
+        // `lazy` may be removed by either path; reading it must not resurrect anything.
+        assert_eq!(c.cmd(&["get", "lazy"]), R::Bulk(None));
+        assert_eq!(c.cmd(&["dbsize"]), R::Int(1));
+    }
+    let log = std::fs::read(dir.aof()).unwrap();
+    assert!(log.windows(3).any(|w| w == b"DEL"));
+    assert!(log.windows(4).any(|w| w == b"PXAT"));
+    let srv = dir.start("always");
+    let mut c = Client::connect(&srv);
+    assert_eq!(c.cmd(&["dbsize"]), R::Int(1));
+    assert_eq!(c.cmd(&["get", "short"]), R::Bulk(None));
+}
+
+#[test]
+fn appendonly_off_writes_nothing() {
+    let dir = Dir::new("off");
+    let srv = common::TestServer::start_with(&["--dir".into(), dir.0.to_str().unwrap().into()]);
+    let mut c = Client::connect(&srv);
+    c.ok(&["set", "a", "1"]);
+    assert!(!dir.aof().exists());
+}

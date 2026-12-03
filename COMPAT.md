@@ -30,6 +30,7 @@ Ignored by tags: tests needing `DEBUG`.
 | --- | --- |
 | `INCRBYFLOAT` precision | Redis uses 80-bit `long double`; rudis uses `f64` rounded to 15 significant digits, so results with more than 15 digits differ. |
 | `LCS`, `SETBIT`/`GETBIT`/`BITCOUNT`, `OBJECT`, `DEBUG` | Not implemented. |
+| `CLIENT UNBLOCK`, `CLIENT ID`, `SWAPDB`, keyspace notifications, sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) | Not implemented (`PUBSUB SHARDCHANNELS`/`SHARDNUMSUB` reply empty). |
 | `HELLO` | `HELLO`/`HELLO 2` work; `HELLO 3` replies `NOPROTO` (RESP3 not implemented). |
 | `CONFIG SET` | `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lazyfree-lazy-user-del` take effect; everything else is accepted and ignored. `CONFIG GET` knows those plus a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
@@ -67,7 +68,7 @@ pass, and string/incr/keyspace/expire still pass (the previously skipped WRONGTY
 now run). Added beyond the plan: `LMPOP`, `LPOS`, `HRANDFIELD`, `HSCAN`, `MEMORY USAGE` (estimate), `HELLO 2`.
 
 Skipped via `tcl-skips.txt`: everything blocking (`BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`, "Linked LMOVEs",
-"Unblock fairness", "client unblock", commandstats; stage 8); `RESP3`-only tests (run with `--tags -resp3`);
+"Unblock fairness", "client unblock", commandstats; stage 8 lifted the blocking-command skips, see below); `RESP3`-only tests (run with `--tags -resp3`);
 `DUMP`/`RESTORE` ("... of various encodings"); `COPY` for set/zset/stream and `MGET against non-string
 key` (need set/zset/stream commands). `DEBUG`-tagged encoding tests are ignored by tag.
 
@@ -83,7 +84,7 @@ i64 and there are at most 512, converted one way to a HashSet otherwise. Impleme
 `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP [count]`, `SRANDMEMBER [±count]`, `SMOVE`, `SINTER`,
 `SINTERCARD`, `SUNION`, `SDIFF`, the three `*STORE` variants and `SSCAN`. `unit/type/set` passes, and
 `unit/scan` now runs to the end (previously blocked on `SADD`); string/incr/keyspace/expire/list/hash still pass.
-Skipped: `SMOVE only notify dstset ...` (needs `WATCH`/`MULTI`, stage 7); the `DEBUG RELOAD`/long-chain
+Skipped: `SMOVE only notify dstset ...` (needs keyspace notifications, not implemented); the `DEBUG RELOAD`/long-chain
 tests are ignored by tag. Deviations: `SSCAN` returns the whole set at cursor 0 in one call (COUNT validated,
 then ignored); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
 (IntSets come out sorted); there is no `OBJECT ENCODING` (encoding assertions run with `--ignore-encoding`);
@@ -92,8 +93,8 @@ the Hash form has no listpack stage.
 ## Stage 5: sorted sets
 
 `unit/type/zset` passes (`--ignore-encoding`, same tags as above) apart from skips: `BZPOPMIN/BZPOPMAX/BZMPOP`
-and their blocking tests (blocking commands arrive in stage 8; `/BZ(M)?POP` and `/BZ(POP|MPOP)(MIN|MAX)?` in
-`tcl-skips.txt`), `RESP3` variants, `ZMPOP propagate` (replication) and `ZSCORE after a DEBUG RELOAD` (`needs:debug`).
+and their blocking tests (blocking commands arrived in stage 8, which removed the `/BZ(M)?POP` skips from
+`tcl-skips.txt`; see below), `RESP3` variants, `ZMPOP propagate` (replication) and `ZSCORE after a DEBUG RELOAD` (`needs:debug`).
 Implemented: ZADD (NX XX GT LT CH INCR), ZINCRBY, ZREM, ZCARD, ZSCORE, ZMSCORE, ZRANK/ZREVRANK (WITHSCORE), ZCOUNT,
 ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
 ZREVRANGEBYLEX, ZRANGESTORE, ZLEXCOUNT, ZREMRANGEBY{RANK,SCORE,LEX}, ZPOPMIN/ZPOPMAX, ZMPOP, ZUNION/ZINTER/ZDIFF(+STORE),
@@ -121,3 +122,46 @@ for collections over 64 elements because `lazyfree-lazy-user-del` defaults to `y
 `lazyfreed_objects`, `evicted_keys`. `DEL`/`UNLINK` of a key that is expired but not yet deleted now return 0
 (previously 1). The Tcl `unit/maxmemory` suite was not run (the harness is not set up in this environment; it
 also needs `DEBUG` and client-eviction features that do not exist).
+
+## Stage 8: transactions, blocking commands, pub/sub
+
+**The Tcl suites were not run for this stage** (no `tclsh` in the build environment): `unit/multi`,
+`unit/pubsub` and the blocking tests of `unit/type/list` and `unit/type/zset` are unverified. The behaviour is
+covered by `crates/server/tests/tx_blocking_pubsub.rs` (MULTI/EXEC/WATCH semantics, OOM on EXEC, the
+50-client WATCH race, wake-up order, BLMOVE chains, pipelining behind a blocked command, pub/sub and the slow
+subscriber) and by `transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped` in `tests/aof.rs`.
+`tcl-skips.txt` no longer skips `BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`/`BZPOP*`/`BZMPOP` and
+"Linked LMOVEs"; it now skips tests for features that do not exist (`SORT`, `SWAPDB`, keyspace notifications,
+`CLIENT UNBLOCK`/`CLIENT REPLY`, scripts, replication propagation, RESP3 push, sharded pub/sub). Run with
+`--single unit/multi --single unit/pubsub` added to the command above.
+
+Implemented: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `RESET`; `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
+`BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`; `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`,
+`PUBSUB CHANNELS|NUMSUB|NUMPAT`; `PING` in subscribe mode replies `["pong", arg]`; INFO has `blocked_clients`,
+`pubsub_channels`, `pubsub_patterns`.
+
+How it works and where it differs from Redis:
+
+- **Change notification.** `Db::touch` is called by every mutating `Db` path (set/insert/overwrite, TTL change,
+  remove, lazy and active expiry, eviction, `FLUSHDB`/`FLUSHALL`). Keys opened with `lookup_write`/
+  `get_typed_mut` are touched at the end of the command only if it changed data, so a no-op write (`SREM` of a
+  missing member) does not fail a `WATCH`. Writes that report a change touch every key they opened for writing,
+  which can be slightly broader than Redis' per-command `signalModifiedKey`.
+- **WATCH** follows Redis 7: a key that expires after `WATCH` fails `EXEC`; a key already expired at `WATCH`
+  time does not fail it when it is deleted; `FLUSH*` fails only watchers of keys that existed.
+- **EXEC** with a queued `DENYOOM` command over `maxmemory` replies `EXECABORT ... OOM ...`; while queueing, every
+  command is refused with OOM (as Redis). Errors while queueing (unknown command, arity, OOM, subscribe mode)
+  make `EXEC` abort. In the AOF, a transaction with two or more logged writes is wrapped in `MULTI`/`EXEC`;
+  on load, a file that ends inside `MULTI` is truncated back to the `MULTI`.
+- **Blocking.** A blocked client is queued per key (`Db` keeps `key -> VecDeque<client>`) and its remaining
+  pipeline waits in the input buffer. After each command (and after `EXEC` as a whole) the loop serves the keys
+  touched meanwhile, waking waiters in blocking order while the key holds a value of the right type; a woken
+  client re-runs its original command (as Redis 7 does), so a `BRPOPLPUSH` to a wrong-type destination gets
+  `WRONGTYPE` and the element stays for the next waiter. There is no `Effect::Wake`: readiness lives in `Db`.
+  Timeouts are checked every loop iteration (the poll timeout is shortened to the nearest deadline), not only
+  in the 10 Hz cron. Served pops are logged as `LPOP`/`RPOP`/`LMOVE`/`ZPOPMIN`/`ZPOPMAX` (with a count for
+  `BLMPOP`/`BZMPOP`). Inside `MULTI` (and while loading the AOF) blocking commands reply null at once.
+- **Pub/sub.** `PUBLISH` returns one `Effect::Send` per receiver; the loop appends the message to their output
+  buffers. A subscriber whose output buffer exceeds 32 MB is disconnected (Redis' pubsub hard limit; there is
+  no soft limit/time window). `PUBSUB CHANNELS` order is hash order.
+- Connection ids are slab indices (reused after a disconnect); there is no `CLIENT ID`.

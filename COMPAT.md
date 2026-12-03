@@ -31,9 +31,9 @@ Ignored by tags: tests needing `DEBUG`.
 | `INCRBYFLOAT` precision | Redis uses 80-bit `long double`; rudis uses `f64` rounded to 15 significant digits, so results with more than 15 digits differ. |
 | `LCS`, `SETBIT`/`GETBIT`/`BITCOUNT`, `OBJECT`, `DEBUG` | Not implemented. |
 | `HELLO` | `HELLO`/`HELLO 2` work; `HELLO 3` replies `NOPROTO` (RESP3 not implemented). |
-| `CONFIG SET` | Accepted and ignored; `CONFIG GET` knows a handful of static parameters. |
+| `CONFIG SET` | `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lazyfree-lazy-user-del` take effect; everything else is accepted and ignored. `CONFIG GET` knows those plus a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
-| `INFO` | Minimal `# Server` and `# Keyspace` (current db only) sections. |
+| `INFO` | Minimal `# Server`, `# Memory`, `# Stats` and `# Keyspace` (current db only) sections; the section argument is ignored. |
 
 ## Stage 3: Dict, SCAN
 
@@ -100,3 +100,24 @@ ZREVRANGEBYLEX, ZRANGESTORE, ZLEXCOUNT, ZREMRANGEBY{RANK,SCORE,LEX}, ZPOPMIN/ZPO
 ZINTERCARD, ZRANDMEMBER, ZSCAN (always the whole set, cursor 0). Deviations: lex ranges are an O(n) scan, not a
 skiplist descent; scores print as the shortest round-trip decimal (like Redis 7.2 `fpconv`), exponent form outside
 1e-6..1e21 (not checked against Redis for extreme values).
+
+## Stage 7: eviction and lazy free
+
+`used_memory` comes from a counting `#[global_allocator]`: it is the exact number of bytes requested by the
+process, so (unlike Redis) it includes client buffers, the AOF buffer and command arguments being executed, and
+excludes allocator overhead/fragmentation (RSS is ~20% higher). `maxmemory` accepts Redis units (`100mb`, `1gb`,
+`1k`=1000). Policies: `noeviction`, `allkeys-lru`, `allkeys-random`, `volatile-lru`, `volatile-random`,
+`volatile-ttl`; the LFU policies are not implemented (`CONFIG SET` rejects them). Eviction runs before every
+command and in the cron tick; it is limited to 500 us per call and replies `-OOM command not allowed when used
+memory > 'maxmemory'.` to `DENYOOM` commands only when nothing could be freed (no candidates left, or the time ran
+out without lowering memory), like Redis `EVICT_FAIL`; a time-limited round that freed something lets the command
+run. The LRU clock has 1 s resolution and lives in the entry as a full `u32` (Redis: 24 bits). Evicted keys go to
+the AOF as `DEL`; evicted values are freed synchronously.
+
+Lazy free: `UNLINK` always hands the value to the background thread (Redis frees small values inline); `DEL` does it
+for collections over 64 elements because `lazyfree-lazy-user-del` defaults to `yes` here (Redis default: `no`);
+`FLUSHALL`/`FLUSHDB ASYNC` hand over the whole tables, without an argument they stay synchronous. Overwrites
+(`SET` over a big collection) and expiry still free inline. INFO shows `lazyfree_pending_objects`,
+`lazyfreed_objects`, `evicted_keys`. `DEL`/`UNLINK` of a key that is expired but not yet deleted now return 0
+(previously 1). The Tcl `unit/maxmemory` suite was not run (the harness is not set up in this environment; it
+also needs `DEBUG` and client-eviction features that do not exist).

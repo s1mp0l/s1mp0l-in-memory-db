@@ -15,7 +15,7 @@ Dec 2, 2026 · @Ilya Sidaruk
 | 4. TTL и таймеры | готов, Tcl: expire | #3 |
 | 5. Типы данных | готов (list, hash, set, zset, scan проходят в Tcl) | #5 |
 | 6. Персистентность | готов: AOF (always/everysec/no), загрузка с обрезкой битого хвоста, `BGREWRITEAOF`, `SAVE`-снапшот; `BGREWRITEAOF` синхронный (пауза ~1 с на 1M ключей, ~3 с на 5M) | #7 |
-| 7. Вытеснение и фоновая работа | готов: учёт памяти через считающий `#[global_allocator]` (`INFO memory`), `maxmemory`/`maxmemory-policy`/`maxmemory-samples` из аргументов и `CONFIG SET`; политики noeviction, allkeys-lru/random, volatile-lru/random/ttl (пул из 16 кандидатов, лимит 500 мкс, вытесненные ключи в AOF как `DEL`); отложенное освобождение в фоновом потоке (UNLINK, DEL больших коллекций, FLUSHALL/FLUSHDB ASYNC); эксперимент с Ципфом и замеры в `BENCH.md` (худшая задержка соседа при `DEL` 5M-множества 55–59 мс → 27–41 мс, сам `DEL` ~1,5 мс). LFU не сделан; Tcl `unit/maxmemory` не запускался | |
+| 7. Вытеснение и фоновая работа | готов: учёт памяти через считающий `#[global_allocator]` (`INFO memory`), `maxmemory`/`maxmemory-policy`/`maxmemory-samples` из аргументов и `CONFIG SET`; политики noeviction, allkeys-lru/random, volatile-lru/random/ttl (пул из 16 кандидатов, лимит 500 мкс, вытесненные ключи в AOF как `DEL`); отложенное освобождение в фоновом потоке (UNLINK, DEL больших коллекций, FLUSHALL/FLUSHDB ASYNC); эксперимент с Ципфом и замеры в `BENCH.md` (худшая задержка соседа при `DEL` 5M-множества 55–59 мс → 27–41 мс, сам `DEL` ~1,5 мс). LFU не сделан; Tcl `unit/maxmemory` не запускался | #9 |
 | 8. Транзакции, блокирующие, pub/sub | не начат | |
 | 9–11 | не начаты | |
 

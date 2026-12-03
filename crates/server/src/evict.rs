@@ -294,3 +294,158 @@ mod tests {
         assert_eq!(dbs[0].len(), 0);
     }
 }
+
+/// 7.3: how close is sampled LRU to exact LRU? Zipf-distributed reads over a keyspace twice
+/// the capacity; a miss inserts the key and evicts one when over capacity.
+/// `cargo test --release -p server zipf_table -- --ignored --nocapture` prints the full table.
+#[cfg(test)]
+mod zipf_experiment {
+    use super::*;
+    use crate::db::Value;
+    use std::collections::{BTreeMap, HashMap};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Zipf over ranks `0..n` with exponent `s`, sampled by binary search in the CDF.
+    struct Zipf(Vec<f64>);
+
+    impl Zipf {
+        fn new(n: usize, s: f64) -> Zipf {
+            let mut acc = 0.0;
+            let mut cdf: Vec<f64> = (1..=n)
+                .map(|r| {
+                    acc += 1.0 / (r as f64).powf(s);
+                    acc
+                })
+                .collect();
+            cdf.iter_mut().for_each(|c| *c /= acc);
+            Zipf(cdf)
+        }
+        fn sample(&self, rng: &mut Rng) -> usize {
+            let u = rng.unit();
+            self.0.partition_point(|&c| c < u).min(self.0.len() - 1)
+        }
+    }
+
+    pub struct Setup {
+        pub keys: usize,
+        pub requests: usize,
+        pub s: f64,
+        /// Requests per LRU clock tick (1 = exact order; the server ticks once per second).
+        pub per_tick: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Algo {
+        Sampled(usize),
+        Random,
+        Exact,
+    }
+
+    /// Hit rate over the second half of the requests (the first half warms the cache).
+    pub fn hit_rate(st: &Setup, algo: Algo) -> f64 {
+        let cap = st.keys / 2;
+        let zipf = Zipf::new(st.keys, st.s);
+        // Same request sequence for every algorithm; ranks are scattered over key names.
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let names: Vec<Bytes> = (0..st.keys)
+            .map(|i| Bytes::from(format!("key:{}", (i * 7919) % st.keys)))
+            .collect();
+        let mut hits = 0usize;
+        let measured_from = st.requests / 2;
+        match algo {
+            Algo::Exact => {
+                let mut stamp: HashMap<usize, usize> = HashMap::new();
+                let mut order: BTreeMap<usize, usize> = BTreeMap::new();
+                for t in 0..st.requests {
+                    let k = zipf.sample(&mut rng);
+                    if let Some(old) = stamp.insert(k, t) {
+                        order.remove(&old);
+                        hits += (t >= measured_from) as usize;
+                    } else if stamp.len() > cap {
+                        let (_, victim) = order.pop_first().expect("non-empty");
+                        stamp.remove(&victim);
+                    }
+                    order.insert(t, k);
+                }
+            }
+            Algo::Sampled(_) | Algo::Random => {
+                let (policy, samples) = match algo {
+                    Algo::Sampled(n) => (Policy::AllKeysLru, n),
+                    _ => (Policy::AllKeysRandom, 1),
+                };
+                let mut dbs = vec![Db::new()];
+                let mut ev = Evictor::new();
+                for t in 0..st.requests {
+                    dbs[0].set_lru_clock((t / st.per_tick) as u32);
+                    let key = &names[zipf.sample(&mut rng)];
+                    if dbs[0].lookup_read(key).is_some() {
+                        hits += (t >= measured_from) as usize;
+                    } else {
+                        dbs[0].set(key, Value::Str(Vec::new()));
+                        if dbs[0].len() > cap {
+                            ev.evict_one(&mut dbs, policy, samples);
+                        }
+                    }
+                }
+            }
+        }
+        hits as f64 / (st.requests - measured_from) as f64
+    }
+
+    #[test]
+    fn sampling_10_is_close_to_exact_lru() {
+        let st = Setup {
+            keys: 4000,
+            requests: 100_000,
+            s: 1.0,
+            per_tick: 1,
+        };
+        let exact = hit_rate(&st, Algo::Exact);
+        let s10 = hit_rate(&st, Algo::Sampled(10));
+        let s1 = hit_rate(&st, Algo::Sampled(1));
+        let random = hit_rate(&st, Algo::Random);
+        assert!(
+            (exact - s10).abs() < 0.02,
+            "exact {exact} vs sample-10 {s10}"
+        );
+        assert!(random < s10 && s1 <= s10 + 0.01, "{random} {s1} {s10}");
+    }
+
+    #[test]
+    #[ignore = "experiment: run in release with --nocapture"]
+    fn zipf_table() {
+        for (s, per_tick) in [(1.0, 1), (0.8, 1), (1.0, 1000)] {
+            let st = Setup {
+                keys: 200_000,
+                requests: 4_000_000,
+                s,
+                per_tick,
+            };
+            let mut row = format!("s={s} keys={} per_tick={per_tick}:", st.keys);
+            for (name, a) in [
+                ("random", Algo::Random),
+                ("sample1", Algo::Sampled(1)),
+                ("sample5", Algo::Sampled(5)),
+                ("sample10", Algo::Sampled(10)),
+                ("exact", Algo::Exact),
+            ] {
+                row.push_str(&format!(" {name}={:.4}", hit_rate(&st, a)));
+            }
+            println!("{row}");
+        }
+    }
+}

@@ -403,7 +403,10 @@ fn evictions_are_logged_to_the_aof() {
     assert!(left < 5000, "{left}");
     drop(c);
     drop(srv);
-    let aof = std::fs::read(dir.0.join("appendonly.aof")).unwrap();
+    let aof: Vec<u8> = common::aof_paths(&dir.0)
+        .iter()
+        .flat_map(|p| std::fs::read(p).unwrap())
+        .collect();
     assert!(aof.windows(9).any(|w| w == b"$3\r\nDEL\r\n"));
     let srv = common::TestServer::start_with(&base);
     let mut c = Client::connect(&srv);

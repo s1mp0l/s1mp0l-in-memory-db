@@ -3,10 +3,10 @@
 mod aofcmd;
 mod expire;
 mod hash;
-mod keys;
+pub mod keys;
 mod list;
 pub mod pubsub;
-mod server;
+pub mod server;
 mod set;
 mod string;
 mod tx;
@@ -19,7 +19,6 @@ use bytes::{Bytes, BytesMut};
 pub use pubsub::PubSub;
 use resp::RespWrite;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ERR_WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 pub const ERR_NOT_INT: &str = "ERR value is not an integer or out of range";
@@ -120,8 +119,10 @@ pub struct Ctx<'a> {
     /// Commands to append to the AOF instead of the client's own (relative TTLs, random
     /// choices and float results are turned into deterministic forms).
     pub rewrite: Option<Vec<Vec<Bytes>>>,
-    /// Channel and pattern subscriptions of every client.
+    /// Channel and pattern subscriptions of the clients of this shard's thread.
     pub pubsub: &'a mut PubSub,
+    /// Clients waiting in a blocking command on this shard (INFO inside EXEC).
+    pub blocked_clients: usize,
 }
 
 pub use zset::format_score;
@@ -186,18 +187,6 @@ impl Ctx<'_> {
     }
 }
 
-static BLOCKED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
-
-/// Number of clients waiting in a blocking command (INFO `blocked_clients`).
-pub fn blocked_clients() -> usize {
-    BLOCKED_CLIENTS.load(Ordering::Relaxed)
-}
-
-/// Set by the event loop whenever its set of blocked clients changes.
-pub fn set_blocked_clients(n: usize) {
-    BLOCKED_CLIENTS.store(n, Ordering::Relaxed);
-}
-
 /// Parse a blocking timeout in seconds (Redis `getTimeoutFromObjectOrReply`): `Ok(None)` waits
 /// forever, `Ok(Some(t))` is an absolute unix ms deadline. The error is the reply text.
 pub fn parse_timeout(arg: &[u8], now_ms: u64) -> Result<Option<u64>, &'static str> {
@@ -230,13 +219,61 @@ pub struct CommandSpec {
     /// 2 = exactly 2 including the command name; -3 = at least 3.
     pub arity: i16,
     pub flags: CmdFlags,
-    #[allow(dead_code)] // used for shard selection (stage 9)
+    /// Static key positions (Redis `firstkey`/`lastkey`/`step`); `last_key` < 0 counts from
+    /// the end. 0 = no static keys (see `key_indices` for numkeys-style commands).
     pub first_key: i8,
-    #[allow(dead_code)]
     pub last_key: i8,
-    #[allow(dead_code)]
     pub key_step: i8,
     pub handler: Handler,
+}
+
+impl CommandSpec {
+    /// Positions of the keys in `argv` (shard routing). Static ranges come from the table;
+    /// numkeys-style commands (`LMPOP`, `ZUNIONSTORE`, ...) and `MEMORY USAGE` are parsed here.
+    /// An unparsable numkeys yields no keys: the handler then replies with the error.
+    pub fn key_indices(&self, argv: &[Bytes]) -> Vec<usize> {
+        let n = argv.len();
+        if self.first_key > 0 {
+            let first = self.first_key as usize;
+            let last = if self.last_key < 0 {
+                n as isize + self.last_key as isize
+            } else {
+                self.last_key as isize
+            };
+            if last < first as isize {
+                return Vec::new();
+            }
+            let last = (last as usize).min(n.saturating_sub(1));
+            return (first..=last)
+                .step_by(self.key_step.max(1) as usize)
+                .collect();
+        }
+        // (index of numkeys, extra key positions before it)
+        let (numkeys_at, fixed): (usize, &[usize]) = match self.name {
+            "lmpop" | "zmpop" | "sintercard" | "zunion" | "zinter" | "zdiff" | "zintercard" => {
+                (1, &[])
+            }
+            "blmpop" | "bzmpop" => (2, &[]),
+            "zunionstore" | "zinterstore" | "zdiffstore" => (2, &[1]),
+            "memory" => {
+                return if n >= 3 && argv[1].eq_ignore_ascii_case(b"USAGE") {
+                    vec![2]
+                } else {
+                    Vec::new()
+                };
+            }
+            _ => return Vec::new(),
+        };
+        let Some(k) = argv.get(numkeys_at).and_then(|a| parse_i64(a)) else {
+            return Vec::new();
+        };
+        if k < 1 || k as usize > n.saturating_sub(numkeys_at + 1) {
+            return Vec::new();
+        }
+        let mut v = fixed.to_vec();
+        v.extend(numkeys_at + 1..numkeys_at + 1 + k as usize);
+        v
+    }
 }
 
 const fn spec(
@@ -450,6 +487,12 @@ pub struct CommandTable {
     map: HashMap<String, &'static CommandSpec>,
 }
 
+/// The process-wide command table (immutable, shared by every shard thread).
+pub fn table() -> &'static CommandTable {
+    static T: std::sync::OnceLock<CommandTable> = std::sync::OnceLock::new();
+    T.get_or_init(CommandTable::new)
+}
+
 impl Default for CommandTable {
     fn default() -> Self {
         Self::new()
@@ -513,6 +556,7 @@ struct Runner<'a> {
     table: &'a CommandTable,
     dbs: &'a mut [Db],
     pubsub: &'a mut PubSub,
+    blocked_clients: usize,
     log: Vec<(usize, Vec<Bytes>)>,
     effects: Vec<Effect>,
 }
@@ -539,6 +583,7 @@ impl Runner<'_> {
             effects: Vec::new(),
             rewrite: None,
             pubsub: self.pubsub,
+            blocked_clients: self.blocked_clients,
         };
         (spec.handler)(&mut ctx, argv);
         let (dirty, rewrite, effects) = (ctx.dirty, ctx.rewrite.take(), ctx.effects);
@@ -614,45 +659,43 @@ pub fn unwatch_all(dbs: &mut [Db], client: &mut ClientState) {
     }
 }
 
-/// Take the client out of every blocking queue (it stays `blocked` only if the caller says so).
-pub fn unblock_client(dbs: &mut [Db], client: &mut ClientState) -> Option<Blocked> {
-    let b = client.blocked.take()?;
-    for k in &b.keys {
-        dbs[b.db].unblock(k, client.id);
-    }
-    Some(b)
-}
-
-/// A client disconnects: forget its watches, blocking queues and subscriptions.
-pub fn release_client(dbs: &mut [Db], pubsub: &mut PubSub, client: &mut ClientState) {
-    unwatch_all(dbs, client);
-    unblock_client(dbs, client);
-    pubsub.remove_client(client);
-    client.multi = None;
-}
-
 /// Run one client command: MULTI queueing, subscribe-mode and OOM checks, EXEC, then the
 /// handler. Used by the event loop and by the AOF loader (a client without a socket).
 /// `oom`: memory is over `maxmemory` and eviction could not free enough.
 /// `Effect::FlushAll` is applied here; the other effects are returned to the caller.
 pub fn run_command(
-    table: &CommandTable,
     dbs: &mut [Db],
     pubsub: &mut PubSub,
     client: &mut ClientState,
     out: &mut BytesMut,
     argv: &[Bytes],
     oom: bool,
+    blocked_clients: usize,
 ) -> (Outcome, Vec<Effect>) {
     let mut r = Runner {
-        table,
+        table: table(),
         dbs,
         pubsub,
+        blocked_clients,
         log: Vec::new(),
         effects: Vec::new(),
     };
     r.dispatch(client, out, argv, oom);
     (Outcome { log: r.log }, r.effects)
+}
+
+/// Whether `run_command` would refuse `argv` with OOM when memory is over the limit (queueing
+/// inside MULTI, a DENYOOM command, or EXEC of a transaction containing one). Lets a shard ask
+/// the router to evict on other shards first, before anything has run.
+pub fn refused_on_oom(table: &CommandTable, client: &ClientState, argv: &[Bytes]) -> bool {
+    let Some(spec) = argv.first().and_then(|n| table.lookup(n)) else {
+        return false;
+    };
+    match &client.multi {
+        Some(m) if spec.name == "exec" => m.flags.contains(CmdFlags::DENYOOM),
+        Some(_) => !spec.flags.contains(CmdFlags::NO_QUEUE),
+        None => spec.flags.contains(CmdFlags::DENYOOM),
+    }
 }
 
 impl Runner<'_> {
@@ -792,6 +835,7 @@ pub fn run(db: &mut Db, client: &mut ClientState, args: &[&str]) -> String {
         effects: Vec::new(),
         rewrite: None,
         pubsub: &mut pubsub,
+        blocked_clients: 0,
     };
     TABLE.with(|t| t.execute(&mut ctx, &argv));
     String::from_utf8_lossy(&out).into_owned()
@@ -887,25 +931,19 @@ mod aof_rewrite_tests {
 
     /// Run a command at time `now`; returns the commands the AOF would record.
     fn logged(db: &mut Db, args: &[&str]) -> Vec<String> {
-        thread_local! { static TABLE: CommandTable = CommandTable::new(); }
         let argv: Vec<Bytes> = args
             .iter()
             .map(|a| Bytes::copy_from_slice(a.as_bytes()))
             .collect();
         let mut client = ClientState::default();
-        TABLE.with(|t| run_logged(t, std::slice::from_mut(db), &mut client, &argv))
+        run_logged(std::slice::from_mut(db), &mut client, &argv)
     }
 
     /// Run `argv` as `client`; the AOF records as "db: command" strings.
-    fn run_logged(
-        t: &CommandTable,
-        dbs: &mut [Db],
-        client: &mut ClientState,
-        argv: &[Bytes],
-    ) -> Vec<String> {
+    fn run_logged(dbs: &mut [Db], client: &mut ClientState, argv: &[Bytes]) -> Vec<String> {
         let mut out = BytesMut::new();
         let mut ps = PubSub::default();
-        let (o, _) = run_command(t, dbs, &mut ps, client, &mut out, argv, false);
+        let (o, _) = run_command(dbs, &mut ps, client, &mut out, argv, false, 0);
         o.log
             .iter()
             .map(|(_, c)| {

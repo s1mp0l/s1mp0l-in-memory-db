@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/resp", "crates/ds", "crates/server"]
+members = ["crates/resp", "crates/ds", "crates/server", "crates/bench"]
 
 [profile.release]
 debug = 1

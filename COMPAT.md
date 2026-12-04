@@ -165,3 +165,74 @@ How it works and where it differs from Redis:
   buffers. A subscriber whose output buffer exceeds 32 MB is disconnected (Redis' pubsub hard limit; there is
   no soft limit/time window). `PUBSUB CHANNELS` order is hash order.
 - Connection ids are slab indices (reused after a disconnect); there is no `CLIENT ID`.
+
+## Stage 9: thread-per-core
+
+`--threads N` (default 1) starts N threads, each with a single-threaded Tokio runtime, its own `Shard`
+(`crates/server/src/shard.rs`) and its own listening socket on the shared port (`SO_REUSEPORT`; a plain probe
+bind first keeps "port already in use" an error). A key belongs to shard `xxh3(key) % N`. The integration
+tests run with `RUDIS_TEST_THREADS=1` (default) and `=4`; `tests/multi_shard.rs` always uses at least 4 shards
+(cross-shard transactions, `WATCH`, blocking, pipeline order, 1000 concurrent clients). With `--threads 1`
+every command runs on the one shard exactly as in stage 8. With N > 1:
+
+- **Routing** (`net/router.rs`): a command whose keys all belong to one shard runs there as a whole, with the
+  client state moved along (no channel when it is the connection's own thread). Replies keep their order: the
+  connection awaits each command (or each pipeline group, below) before the next one.
+- **Split commands**: `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per
+  shard, sent in parallel and merged in argument order. `MSET` is not atomic across shards.
+- **Global barrier** (`Router::barrier` in `net/server.rs`): the connection's thread takes a process-wide async
+  lock (so only one barrier exists at a time and two never wait for each other), sends every other shard a
+  "park" job and waits until all of them run it. A parked shard thread then only executes jobs sent on its
+  private park channel (blocking its thread, so neither its connections' fast path nor its queue runs). The
+  holder's own shard is protected by not yielding: the section runs through `run_now`, which polls the future
+  once and panics if it would wait (every hop under the barrier is a synchronous round trip to a parked
+  thread). On release each shard writes its AOF buffer before the reply goes out. What a shard logs during one
+  barrier is one group in its AOF (`MULTI` ... `EXEC` if more than one command), so a torn write is dropped on
+  load per shard; there is no cross-file atomicity (a crash can keep one shard's part of a transaction and
+  lose another's).
+- **Other multi-key commands across shards** (`RENAME`, `COPY` (also with `DB`), `SMOVE`, `LMOVE`, `RPOPLPUSH`,
+  `SINTERSTORE`, `ZUNIONSTORE`, `SUNION`, `MSETNX`, `LMPOP`, ...) run **atomically under the barrier**: the
+  keys are copied from their shards, the command runs on a scratch keyspace, and changed keys are written back
+  (logged as `DEL` + rewrite form). The price is a pause of every shard for the duration (tens of microseconds
+  plus one round trip per involved shard); a workload made of such commands does not scale with N.
+- **`MULTI`/`EXEC`**: a transaction whose queued and watched keys all belong to one shard runs there as
+  before (no barrier). Otherwise (keys on several shards, or a queued server-wide command such as `DBSIZE`,
+  `FLUSHALL`, `KEYS`, `PUBLISH`, `INFO`, `SAVE`) `EXEC` takes the barrier, checks the watches, and routes each
+  queued command as if sent alone (split, gathered, fanned out), so no other client sees it half done.
+  `SUBSCRIBE` queued in a transaction subscribes on the connection's own thread, as outside one. Blocking
+  commands in a transaction answer at once, as with one shard. `SAVE` inside such a transaction writes the
+  file on the shard thread (it cannot leave the barrier section) and is a point-in-time image.
+- **`WATCH`** registers the client on the owner shard of each key (the existing per-key watcher lists and
+  dirty flags of `Db`, which serve as key versions); a cross-shard `EXEC` checks those flags on every shard
+  under the barrier. `UNWATCH`, `DISCARD`, `RESET`, `EXEC` and a disconnect drop watches on every shard.
+- **Blocking commands whose keys span shards** (`BLPOP a b`, `BLMOVE src dst` to another shard, `BLMPOP`,
+  `BZPOP*`, `BZMPOP`): the command is first tried under the barrier. If it would block, the client is
+  registered as a *remote waiter* on every shard owning a key it waits on, in the same per-key FIFO queues as
+  local waiters. When such a key gets data the shard does not serve the remote waiter itself: it notifies the
+  connection and keeps the key for it (the waiters behind it are not served meanwhile, so FIFO order holds
+  across shards). The connection retries the whole command under the barrier: if served, the result is
+  written back and the client leaves every queue (the key is then offered to the next waiter); if the data was
+  taken by a non-blocking command in between, it keeps its place and waits again. Timeouts are handled by the
+  connection. `INFO blocked_clients` counts such a client once.
+- **Pipelines**: the connection parses every complete command in its buffer (up to 1024) before running them.
+  Consecutive commands that each have keys on a single shard (not blocking, not server-wide, outside `MULTI`
+  and subscribe mode) are sent as one message per shard and the replies are reassembled in the original
+  order. Within a shard the order is kept; across shards the commands run concurrently, so another client may
+  observe a later write of the pipeline (on one shard) before an earlier one (on another), which Redis would
+  not allow. A command that needs memory freed on other shards stops its shard's batch; the rest of that
+  shard's commands then run one by one.
+- **Server-wide commands** run on every shard and are merged: `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`,
+  `RANDOMKEY` (random start shard, so not uniform by key count), `INFO`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`,
+  `PUBSUB CHANNELS|NUMSUB|NUMPAT`. `SCAN` cursors are `inner * N + shard` (a finished shard hands over to the
+  next within the same call while `COUNT` is not reached). `SELECT` is per connection and travels with the
+  client state. `CONFIG SET` changes process-wide atomics, so it applies to every shard at once.
+- **Memory**: the counting allocator is process-wide, so `maxmemory` is enforced on the process total: each
+  shard evicts its own keys while the total is above the limit (with uniform hashing each shard settles near
+  `maxmemory / N`). When a shard cannot free anything for a DENYOOM command, the router asks the other shards
+  to evict before replying OOM.
+- **AOF**: one file per shard, `appendonly.aof` with N = 1, `appendonly.aof.<i>-of-<N>` otherwise; startup
+  refuses files written with another N (no resharding). `SAVE` writes one snapshot file assembled from
+  per-shard parts (each shard serialized at its own instant); loading routes records by key, so a snapshot
+  loads with any N. `BGREWRITEAOF` rewrites every shard's file (synchronously on each shard) before replying.
+- `INFO` has `threads:` and `shard_queue_lengths:` (jobs waiting in each shard's unbounded channel).
+- Client ids are a process-wide counter (no longer slab indices).

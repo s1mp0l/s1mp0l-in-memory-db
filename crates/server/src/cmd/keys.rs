@@ -2,7 +2,7 @@
 
 use super::{Ctx, ERR_NO_KEY, ERR_SYNTAX, Effect};
 use crate::config;
-use crate::db::free_value;
+use crate::db::{Db, free_value};
 use crate::glob::glob_match;
 use bytes::Bytes;
 use resp::RespWrite;
@@ -124,13 +124,13 @@ pub fn flushall(ctx: &mut Ctx, argv: &[Bytes]) {
     ctx.out.simple("OK");
 }
 
-pub fn keys(ctx: &mut Ctx, argv: &[Bytes]) {
-    let pat = &argv[1];
-    // Walk with the scan cursor: correct regardless of the rehash state.
+/// Every live key of `db` matching `pat` (KEYS). Walks with the scan cursor: correct
+/// regardless of the rehash state.
+pub fn matching_keys(db: &Db, pat: &[u8]) -> Vec<Bytes> {
     let mut matched: Vec<Bytes> = Vec::new();
     let mut cursor = 0;
     loop {
-        cursor = ctx.db.scan(cursor, |k, _| {
+        cursor = db.scan(cursor, |k, _| {
             if glob_match(pat, k) {
                 matched.push(k.clone());
             }
@@ -139,64 +139,102 @@ pub fn keys(ctx: &mut Ctx, argv: &[Bytes]) {
             break;
         }
     }
+    matched
+}
+
+pub fn keys(ctx: &mut Ctx, argv: &[Bytes]) {
+    let matched = matching_keys(ctx.db, &argv[1]);
     ctx.out.array_len(matched.len());
     for k in &matched {
         ctx.out.bulk(k);
     }
 }
 
-/// SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]
-pub fn scan(ctx: &mut Ctx, argv: &[Bytes]) {
-    let Some(mut cursor) = std::str::from_utf8(&argv[1])
+/// Parsed `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]` (owned: it travels to other
+/// shards).
+#[derive(Clone)]
+pub struct ScanArgs {
+    pub cursor: u64,
+    pub count: usize,
+    /// `None` for no pattern or `*`.
+    pub pat: Option<Bytes>,
+    pub ty: Option<Bytes>,
+}
+
+/// The error is the reply text.
+pub fn parse_scan(argv: &[Bytes]) -> Result<ScanArgs, &'static str> {
+    let cursor = std::str::from_utf8(&argv[1])
         .ok()
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<u64>().ok())
-    else {
-        return ctx.out.error("ERR invalid cursor");
+        .ok_or("ERR invalid cursor")?;
+    let mut a = ScanArgs {
+        cursor,
+        count: 10,
+        pat: None,
+        ty: None,
     };
-    let mut count = 10usize;
-    let mut pat: Option<&[u8]> = None;
-    let mut ty: Option<&[u8]> = None;
     let mut i = 2;
     while i < argv.len() {
-        let a = &argv[i];
+        let arg = &argv[i];
         let has_arg = i + 1 < argv.len();
-        if a.eq_ignore_ascii_case(b"COUNT") && has_arg {
+        if arg.eq_ignore_ascii_case(b"COUNT") && has_arg {
             match super::parse_i64(&argv[i + 1]) {
-                None => return ctx.out.error(super::ERR_NOT_INT),
-                Some(n) if n < 1 => return ctx.out.error(ERR_SYNTAX),
-                Some(n) => count = n as usize,
+                None => return Err(super::ERR_NOT_INT),
+                Some(n) if n < 1 => return Err(ERR_SYNTAX),
+                Some(n) => a.count = n as usize,
             }
-        } else if a.eq_ignore_ascii_case(b"MATCH") && has_arg {
+        } else if arg.eq_ignore_ascii_case(b"MATCH") && has_arg {
             // "*" matches everything: skip the matcher.
-            pat = Some(&argv[i + 1][..]).filter(|p| *p != b"*");
-        } else if a.eq_ignore_ascii_case(b"TYPE") && has_arg {
-            ty = Some(&argv[i + 1]);
+            a.pat = Some(argv[i + 1].clone()).filter(|p| &p[..] != b"*");
+        } else if arg.eq_ignore_ascii_case(b"TYPE") && has_arg {
+            a.ty = Some(argv[i + 1].clone());
         } else {
-            return ctx.out.error(ERR_SYNTAX);
+            return Err(ERR_SYNTAX);
         }
         i += 2;
     }
+    Ok(a)
+}
+
+/// One SCAN step over `db` from `cursor`: the next cursor (0 = done) and the keys found.
+pub fn scan_page(db: &Db, mut cursor: u64, a: &ScanArgs) -> (u64, Vec<Bytes>) {
     let mut found: Vec<Bytes> = Vec::new();
-    let mut max_iter = count.saturating_mul(10);
+    let mut max_iter = a.count.saturating_mul(10);
     loop {
-        cursor = ctx.db.scan(cursor, |k, v| {
-            if pat.is_none_or(|p| glob_match(p, k))
-                && ty.is_none_or(|t| t.eq_ignore_ascii_case(v.type_name().as_bytes()))
+        cursor = db.scan(cursor, |k, v| {
+            if a.pat.as_ref().is_none_or(|p| glob_match(p, k))
+                && a.ty
+                    .as_ref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case(v.type_name().as_bytes()))
             {
                 found.push(k.clone());
             }
         });
         max_iter -= 1;
-        if cursor == 0 || max_iter == 0 || found.len() >= count {
+        if cursor == 0 || max_iter == 0 || found.len() >= a.count {
             break;
         }
     }
-    ctx.out.array_len(2);
-    ctx.out.bulk(cursor.to_string().as_bytes());
-    ctx.out.array_len(found.len());
-    for k in &found {
-        ctx.out.bulk(k);
+    (cursor, found)
+}
+
+/// SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]
+pub fn scan(ctx: &mut Ctx, argv: &[Bytes]) {
+    let a = match parse_scan(argv) {
+        Ok(a) => a,
+        Err(e) => return ctx.out.error(e),
+    };
+    let (cursor, found) = scan_page(ctx.db, a.cursor, &a);
+    scan_reply(ctx.out, cursor, &found);
+}
+
+pub fn scan_reply(out: &mut bytes::BytesMut, cursor: u64, found: &[Bytes]) {
+    out.array_len(2);
+    out.bulk(cursor.to_string().as_bytes());
+    out.array_len(found.len());
+    for k in found {
+        out.bulk(k);
     }
 }
 

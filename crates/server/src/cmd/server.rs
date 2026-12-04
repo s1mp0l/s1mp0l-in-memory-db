@@ -121,10 +121,31 @@ pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
     }
 }
 
-pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
+/// Server-wide numbers shown by INFO. The router fills it from every shard; the INFO handler
+/// (only reached inside EXEC) from the shard it runs on.
+#[derive(Debug, Default, Clone)]
+pub struct InfoStats {
+    pub blocked_clients: usize,
+    pub pubsub_channels: usize,
+    pub pubsub_patterns: usize,
+    /// Database selected by the client and its key count.
+    pub db: usize,
+    pub keys: usize,
+    pub threads: usize,
+    /// Jobs waiting in each shard's queue (unbounded channels hide overload otherwise).
+    pub queue_lens: Vec<usize>,
+}
+
+pub fn format_info(st: &InfoStats) -> String {
     let mut s = String::new();
     s.push_str("# Server\r\nredis_version:7.2.0\r\nredis_mode:standalone\r\narch_bits:64\r\n");
-    s.push_str(&format!("process_id:{}\r\n\r\n", std::process::id()));
+    s.push_str(&format!("process_id:{}\r\n", std::process::id()));
+    s.push_str(&format!(
+        "io_threads_active:0\r\nthreads:{}\r\n",
+        st.threads
+    ));
+    let queues: Vec<String> = st.queue_lens.iter().map(|n| n.to_string()).collect();
+    s.push_str(&format!("shard_queue_lengths:{}\r\n\r\n", queues.join(",")));
     let used = mem::used_memory() as u64;
     let max = config::maxmemory();
     s.push_str(&format!(
@@ -136,21 +157,35 @@ pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
     ));
     s.push_str(&format!(
         "# Clients\r\nblocked_clients:{}\r\n\r\n# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
-        super::blocked_clients(),
+        st.blocked_clients,
         evict::evicted_keys(),
         bg::lazyfreed_objects(),
-        ctx.pubsub.num_channels(),
-        ctx.pubsub.num_patterns(),
+        st.pubsub_channels,
+        st.pubsub_patterns,
     ));
     s.push_str("# Keyspace\r\n");
-    let n = ctx.db.len();
-    if n > 0 {
+    if st.keys > 0 {
         s.push_str(&format!(
-            "db{}:keys={n},expires=0,avg_ttl=0\r\n",
-            ctx.client.db
+            "db{}:keys={},expires=0,avg_ttl=0\r\n",
+            st.db, st.keys
         ));
     }
-    ctx.out.bulk(s.as_bytes());
+    s
+}
+
+/// INFO inside EXEC: numbers of the shard the transaction runs on (the whole server when
+/// `--threads 1`). Outside a transaction the router answers INFO from every shard.
+pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
+    let st = InfoStats {
+        blocked_clients: ctx.blocked_clients,
+        pubsub_channels: ctx.pubsub.num_channels(),
+        pubsub_patterns: ctx.pubsub.num_patterns(),
+        db: ctx.client.db,
+        keys: ctx.db.len(),
+        threads: 1,
+        queue_lens: vec![0],
+    };
+    ctx.out.bulk(format_info(&st).as_bytes());
 }
 
 pub fn client(ctx: &mut Ctx, argv: &[Bytes]) {

@@ -6,9 +6,9 @@ edition = "2024"
 [dependencies]
 bitflags = "2"
 bytes = "1"
-mio = { version = "1", features = ["os-poll", "net"] }
 ds = { path = "../ds" }
 resp = { path = "../resp" }
 signal-hook = "0.3"
-slab = "0.4"
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros", "io-util"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

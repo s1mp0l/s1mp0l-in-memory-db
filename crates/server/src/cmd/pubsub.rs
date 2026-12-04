@@ -47,8 +47,36 @@ impl PubSub {
         self.patterns.len()
     }
 
+    /// Forget a client by id only (a slow subscriber dropped by its shard).
+    pub fn remove_id(&mut self, id: usize) {
+        for map in [&mut self.channels, &mut self.patterns] {
+            map.retain(|_, v| {
+                v.retain(|&c| c != id);
+                !v.is_empty()
+            });
+        }
+    }
+
+    /// Channels with at least one subscriber matching `pat` (all with `None`).
+    pub fn channel_names(&self, pat: Option<&[u8]>) -> Vec<Bytes> {
+        self.channels
+            .keys()
+            .filter(|c| pat.is_none_or(|p| glob_match(p, c)))
+            .cloned()
+            .collect()
+    }
+
+    pub fn pattern_names(&self) -> Vec<Bytes> {
+        self.patterns.keys().cloned().collect()
+    }
+
+    /// Subscribers of `channel` (PUBSUB NUMSUB).
+    pub fn numsub(&self, channel: &[u8]) -> usize {
+        self.channels.get(channel).map_or(0, |v| v.len())
+    }
+
     /// Messages for every receiver of `msg` on `channel`.
-    fn publish(&self, channel: &[u8], msg: &[u8], effects: &mut Vec<Effect>) -> usize {
+    pub fn publish(&self, channel: &[u8], msg: &[u8], effects: &mut Vec<Effect>) -> usize {
         let mut n = 0;
         if let Some(ids) = self.channels.get(channel) {
             let mut b = BytesMut::new();

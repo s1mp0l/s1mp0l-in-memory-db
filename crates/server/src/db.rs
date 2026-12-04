@@ -141,6 +141,46 @@ pub struct Entry {
     pub expire_at: Option<u64>,
     /// LRU clock (`Db::lru_clock`) at the last access.
     pub lru: u32,
+    /// Snapshot epoch of the last change seen by a running snapshot (stage 10): an entry with
+    /// `version <= cut` has not been written to the running snapshot yet.
+    pub version: u64,
+}
+
+/// A running snapshot of one database (stage 10, snapshot without fork).
+///
+/// Every entry that existed at the start (`version <= cut`) ends up in `buf` exactly once,
+/// with its value at the start: either when the background walk (`Db::snapshot_step`) reaches
+/// it, or earlier, from `Db::before_write`, right before a command changes or deletes it. Both
+/// stamp it with the current version, so the other path skips it. Entries created later carry
+/// the new version and are skipped too.
+pub struct DbSnap {
+    /// Database number written into every record.
+    idx: usize,
+    cut: u64,
+    /// Time of the cut: entries already expired then are not part of the image.
+    now: u64,
+    /// `Dict::scan` cursor of the walk (0 before the first step and once done).
+    cursor: u64,
+    started: bool,
+    done: bool,
+    /// Tables emptied by FLUSHDB / FLUSHALL during the snapshot: frozen, walked first, in
+    /// order (`detached_cursor` belongs to the first one).
+    detached: Vec<Dict<Bytes, Entry>>,
+    detached_cursor: u64,
+    /// Serialized records not handed to the writer yet (`Shard` drains it).
+    pub buf: Vec<u8>,
+    /// Records written so far.
+    pub records: u64,
+}
+
+impl DbSnap {
+    fn emit(&mut self, key: &[u8], e: &Entry) {
+        if e.version <= self.cut && e.expire_at.is_none_or(|t| t >= self.now) {
+            crate::persist::snapshot::serialize_entry(&mut self.buf, self.idx, key, e)
+                .expect("writing to a Vec cannot fail");
+            self.records += 1;
+        }
+    }
 }
 
 /// Number of keys sampled per round of the active expire cycle.
@@ -188,6 +228,10 @@ pub struct Db {
     /// recorded in `del_log` (the AOF turns them into `DEL`).
     pub log_deletes: bool,
     pub del_log: Vec<Bytes>,
+    /// Version stamped on entries created (and, while a snapshot runs, changed) from now on.
+    version: u64,
+    /// The running snapshot, if any.
+    snap: Option<Box<DbSnap>>,
 }
 
 impl Default for Db {
@@ -211,7 +255,118 @@ impl Db {
             lru_clock: 0,
             log_deletes: false,
             del_log: Vec::new(),
+            version: 0,
+            snap: None,
         }
+    }
+
+    // ---- snapshot without fork (stage 10) ----
+
+    /// Start a snapshot of this database as database `idx`: entries with a version up to `cut`
+    /// form the image; from now on entries are stamped with `cut + 1`. `now` is the time of
+    /// the cut (entries expired by then are left out).
+    pub fn begin_snapshot(&mut self, idx: usize, cut: u64, now: u64) {
+        debug_assert!(self.version <= cut, "versions only grow");
+        self.version = cut + 1;
+        self.snap = Some(Box::new(DbSnap {
+            idx,
+            cut,
+            now,
+            cursor: 0,
+            started: false,
+            done: false,
+            detached: Vec::new(),
+            detached_cursor: 0,
+            buf: Vec::new(),
+            records: 0,
+        }));
+    }
+
+    pub fn snapshot(&mut self) -> Option<&mut DbSnap> {
+        self.snap.as_deref_mut()
+    }
+
+    /// Drop the snapshot state (finished or abandoned); returns it.
+    pub fn end_snapshot(&mut self) -> Option<Box<DbSnap>> {
+        let mut s = self.snap.take()?;
+        for d in s.detached.drain(..) {
+            bg::submit_global(Task::Drop(Box::new(d)));
+        }
+        Some(s)
+    }
+
+    /// Hook run before any change or deletion of `key`: while a snapshot runs and the entry was
+    /// not written to it yet, write its current (= start) value first.
+    #[inline]
+    fn before_write(&mut self, key: &[u8]) {
+        let Some(s) = self.snap.as_deref_mut() else {
+            return;
+        };
+        if let Some(e) = self.dict.get_mut(key)
+            && e.version <= s.cut
+        {
+            s.emit(key, e);
+            e.version = self.version;
+        }
+    }
+
+    /// One portion of the walk: visit at least `max` entries (whole buckets), writing the ones
+    /// not written yet. Returns true when this database is done (every entry of the start is
+    /// in `buf`).
+    pub fn snapshot_step(&mut self, max: usize) -> bool {
+        let Some(s) = self.snap.as_deref_mut() else {
+            return true;
+        };
+        if s.done {
+            return true;
+        }
+        let mut seen = 0;
+        // Tables detached by a flush first: nobody changes them any more.
+        while seen < max {
+            let Some(d) = s.detached.first() else { break };
+            let mut out = std::mem::take(&mut s.buf);
+            let (cut, now, idx) = (s.cut, s.now, s.idx);
+            let mut records = 0;
+            s.detached_cursor = d.scan(s.detached_cursor, |k, e| {
+                seen += 1;
+                if e.version <= cut && e.expire_at.is_none_or(|t| t >= now) {
+                    crate::persist::snapshot::serialize_entry(&mut out, idx, k, e)
+                        .expect("writing to a Vec cannot fail");
+                    records += 1;
+                }
+            });
+            s.buf = out;
+            s.records += records;
+            if s.detached_cursor == 0 {
+                let d = s.detached.remove(0);
+                bg::submit_global(Task::Drop(Box::new(d)));
+            }
+        }
+        let mut marks: Vec<Bytes> = Vec::new();
+        while seen < max && s.detached.is_empty() {
+            if s.started && s.cursor == 0 {
+                s.done = true;
+                break;
+            }
+            s.started = true;
+            s.cursor = self.dict.scan(s.cursor, |k, e| {
+                seen += 1;
+                if e.version <= s.cut {
+                    s.emit(k, e);
+                    marks.push(k.clone());
+                }
+            });
+        }
+        if s.started && s.cursor == 0 && s.detached.is_empty() {
+            s.done = true;
+        }
+        let v = self.version;
+        for k in marks {
+            if let Some(e) = self.dict.get_mut(&k) {
+                e.version = v;
+            }
+        }
+        s.done
     }
 
     pub fn set_now(&mut self, now_ms: u64) {
@@ -270,6 +425,11 @@ impl Db {
     pub fn lookup_write(&mut self, key: &[u8]) -> Option<&mut Value> {
         if self.is_observed(key) {
             self.soft_touched.push(Bytes::copy_from_slice(key));
+        }
+        if self.snap.is_some() {
+            // The caller may change the value in place: save the old one first.
+            self.live(key)?;
+            self.before_write(key);
         }
         self.live(key).map(|e| &mut e.value)
     }
@@ -483,6 +643,7 @@ impl Db {
 
     /// Insert or overwrite with an explicit expiry.
     pub fn insert(&mut self, key: &[u8], value: Value, expire_at: Option<u64>) {
+        self.before_write(key);
         let lru = self.lru_clock;
         if let Some(e) = self.dict.get_mut(key) {
             e.value = value;
@@ -494,6 +655,7 @@ impl Db {
                     value,
                     expire_at: None,
                     lru,
+                    version: self.version,
                 },
             );
         }
@@ -502,6 +664,7 @@ impl Db {
 
     /// Overwrite the value but keep the TTL of an existing key (KEEPTTL, INCR, ...).
     pub fn set_keep_ttl(&mut self, key: &[u8], value: Value) {
+        self.before_write(key);
         if let Some(e) = self.dict.get_mut(key) {
             e.value = value;
         } else {
@@ -517,6 +680,7 @@ impl Db {
 
     /// Set or clear the TTL of an existing key; false if the key is absent.
     pub fn set_expire(&mut self, key: &[u8], when: Option<u64>) -> bool {
+        self.before_write(key);
         let Some(e) = self.dict.get_mut(key) else {
             return false;
         };
@@ -534,7 +698,10 @@ impl Db {
         true
     }
 
+    /// Delete `key`. Every deletion (DEL, expiry, eviction, RENAME, ...) ends up here, after
+    /// the snapshot hook.
     pub fn remove(&mut self, key: &[u8]) -> Option<Value> {
+        self.before_write(key);
         let e = self.dict.remove(key)?;
         if e.expire_at.is_some() {
             self.expires.remove(key);
@@ -564,10 +731,25 @@ impl Db {
     pub fn clear(&mut self) -> usize {
         let watched = self.watched_existing();
         let n = self.dict.len();
-        self.dict.clear();
+        if !self.detach_for_snapshot() {
+            self.dict.clear();
+        }
         self.expires.clear();
         self.touch_flushed(watched);
         n
+    }
+
+    /// A flush while a snapshot walks this table: instead of serializing every entry not
+    /// written yet right now, hand the whole table to the snapshot, which walks it later (no
+    /// one changes it any more) and then frees it. False if no snapshot needs it.
+    fn detach_for_snapshot(&mut self) -> bool {
+        match self.snap.as_deref_mut() {
+            Some(s) if !s.done && !self.dict.is_empty() => {
+                s.detached.push(std::mem::take(&mut self.dict));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Remove every key (FLUSHDB). With `lazy` (ASYNC) the old tables are handed whole to the
@@ -577,6 +759,9 @@ impl Db {
             return self.clear();
         }
         let n = self.dict.len();
+        if n > 0 && self.snap.as_ref().is_some_and(|s| !s.done) {
+            return self.clear();
+        }
         if n > 0 {
             let watched = self.watched_existing();
             let dict = std::mem::take(&mut self.dict);

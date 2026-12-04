@@ -155,6 +155,7 @@ pub fn format_info(st: &InfoStats) -> String {
         config::policy().name(),
         bg::pending_frees(),
     ));
+    s.push_str(&crate::persist::job::info());
     s.push_str(&format!(
         "# Clients\r\nblocked_clients:{}\r\n\r\n# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
         st.blocked_clients,
@@ -306,6 +307,9 @@ pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
 
 /// SAVE: synchronous snapshot of every database (the command pauses the loop while it runs).
 pub fn save(ctx: &mut Ctx, _argv: &[Bytes]) {
+    if let Err(e) = crate::persist::job::check_idle_for_save() {
+        return ctx.out.error(&e);
+    }
     let dbs: Vec<&crate::db::Db> = ctx
         .before
         .iter()
@@ -314,7 +318,10 @@ pub fn save(ctx: &mut Ctx, _argv: &[Bytes]) {
         .collect();
     let path = crate::persist::snapshot::config().path();
     match crate::persist::snapshot::save(&path, &dbs) {
-        Ok(()) => ctx.out.simple("OK"),
+        Ok(()) => {
+            crate::persist::job::after_save();
+            ctx.out.simple("OK")
+        }
         Err(e) => ctx.out.error(&format!(
             "ERR snapshot failed: {}",
             e.to_string().replace(['\r', '\n'], " ")

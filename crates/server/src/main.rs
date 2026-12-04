@@ -12,8 +12,11 @@ mod shard;
 #[global_allocator]
 static ALLOC: mem::CountingAlloc = mem::CountingAlloc;
 
+use persist::aof::AofConfig;
+use persist::manifest::{self, AofManifest, ShardFiles};
 use shard::{Shard, shard_of};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -85,29 +88,135 @@ fn threads() -> usize {
     }
 }
 
-/// Replay every shard's AOF file (in parallel, one loader thread per shard).
-fn load_aofs(shards: &mut [Shard], cfg: &persist::aof::AofConfig) {
-    let n = shards.len();
+/// Replay every shard's AOF files (base, then incr files; in parallel, one loader thread per
+/// shard).
+fn load_aofs(shards: &mut [Shard], dir: &Path, m: &AofManifest) {
     std::thread::scope(|sc| {
         let jobs: Vec<_> = shards
             .iter_mut()
-            .map(|s| {
-                let path = cfg.shard_path(s.id, n);
-                sc.spawn(move || (path.clone(), s.load_aof(&path)))
-            })
+            .zip(&m.shards)
+            .map(|(s, files)| sc.spawn(move || (s.id, s.load_aof(dir, files))))
             .collect();
         for j in jobs {
             match j.join().expect("AOF loader panicked") {
-                (p, Ok(st)) => eprintln!(
-                    "rudis: AOF {} loaded: {} commands ({} bytes of torn tail dropped)",
-                    p.display(),
-                    st.commands,
-                    st.truncated
+                (i, Ok((keys, st))) => eprintln!(
+                    "rudis: AOF of shard {i} loaded: {keys} keys from the base, {} commands ({} bytes of torn tail dropped)",
+                    st.commands, st.truncated
                 ),
                 (_, Err(e)) => fatal(e),
             }
         }
     });
+}
+
+/// Load the snapshot (`dbfilename`: one file, or a manifest of parts) into the shards; delete
+/// parts no manifest names. Returns whether any key was loaded.
+fn load_snapshot(
+    shards: &mut [Shard],
+    snap: &persist::snapshot::SnapshotConfig,
+    load: bool,
+) -> bool {
+    let path = snap.path();
+    let n = shards.len();
+    let mut any = false;
+    if load && let Some(recs) = persist::snapshot::read_any(&path).unwrap_or_else(|e| fatal(e)) {
+        any = !recs.is_empty();
+        eprintln!("rudis: loaded {} keys from {}", recs.len(), path.display());
+        for (db, k, e) in recs {
+            shards[shard_of(&k, n)].dbs[db].insert(&k, e.value, e.expire_at);
+        }
+    }
+    let listed = std::fs::read_to_string(&path)
+        .ok()
+        .filter(|t| t.starts_with(manifest::SNAP_MAGIC))
+        .and_then(|t| manifest::parse_snapshot_manifest(&path, &t).ok())
+        .unwrap_or_default();
+    manifest::remove_unlisted(&snap.dir, &listed, |f| {
+        manifest::is_part(&snap.dbfilename, f)
+    });
+    any
+}
+
+/// appendonly on: find the AOF state (manifest; stage 6 single files are adopted into one; a
+/// new manifest when there is no AOF yet, seeded from the snapshot), load it and open each
+/// shard's current incr file. With an AOF, the snapshot is not loaded.
+fn setup_aof(shards: &mut [Shard], cfg: &AofConfig, snap: &persist::snapshot::SnapshotConfig) {
+    let n = shards.len();
+    let dir = cfg.dir.clone();
+    let mpath = AofManifest::path(&dir, &cfg.filename);
+    let store = |m: &AofManifest| {
+        m.store(&mpath)
+            .unwrap_or_else(|e| fatal(format!("cannot write {}: {e}", mpath.display())))
+    };
+    let m = match AofManifest::load(&mpath).unwrap_or_else(|e| fatal(e)) {
+        Some(m) => {
+            if m.shards.len() != n {
+                fatal(format!(
+                    "{} belongs to a server started with --threads {} (this one has {n}); restart with the old value (AOF resharding is not implemented)",
+                    mpath.display(),
+                    m.shards.len()
+                ));
+            }
+            load_aofs(shards, &dir, &m);
+            load_snapshot(shards, snap, false);
+            m
+        }
+        None if cfg.check_layout(n).unwrap_or_else(|e| fatal(e)) => {
+            // Stage 6 layout: one file per shard becomes that shard's first incr file.
+            let m = AofManifest {
+                seq: 0,
+                shards: (0..n)
+                    .map(|i| ShardFiles {
+                        base: None,
+                        incrs: vec![file_name(&cfg.shard_path(i, n))],
+                    })
+                    .collect(),
+            };
+            load_aofs(shards, &dir, &m);
+            load_snapshot(shards, snap, false);
+            store(&m);
+            m
+        }
+        None => {
+            let seeded = load_snapshot(shards, snap, true);
+            let mut m = AofManifest {
+                seq: 1,
+                shards: Vec::with_capacity(n),
+            };
+            for s in shards.iter() {
+                let incr = AofManifest::incr_name(&cfg.filename, 1, s.id);
+                std::fs::File::create(dir.join(&incr))
+                    .unwrap_or_else(|e| fatal(format!("cannot create {incr}: {e}")));
+                let base = (seeded && s.dbs.iter().any(|d| d.len() > 0)).then(|| {
+                    // Seed the AOF with what the snapshot loaded.
+                    let b = AofManifest::base_name(&cfg.filename, 1, s.id);
+                    let dbs: Vec<&db::Db> = s.dbs.iter().collect();
+                    persist::snapshot::save(&dir.join(&b), &dbs)
+                        .unwrap_or_else(|e| fatal(format!("cannot write {b}: {e}")));
+                    b
+                });
+                m.shards.push(ShardFiles {
+                    base,
+                    incrs: vec![incr],
+                });
+            }
+            store(&m);
+            m
+        }
+    };
+    manifest::remove_unlisted(&dir, &m.files(), |f| AofManifest::is_ours(&cfg.filename, f));
+    for (s, files) in shards.iter_mut().zip(&m.shards) {
+        let incr = dir.join(files.incrs.last().expect("parse checks"));
+        s.enable_aof(cfg.clone(), incr)
+            .unwrap_or_else(|e| fatal(format!("cannot open the AOF: {e}")));
+    }
+    persist::job::set_aof(cfg.clone(), m);
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn main() -> std::io::Result<()> {
@@ -119,35 +228,14 @@ fn main() -> std::io::Result<()> {
     let snap = snapshot_config();
     std::fs::create_dir_all(&snap.dir)?;
     persist::snapshot::set_config(snap.clone());
+    persist::job::init_lastsave();
     let mut shards: Vec<Shard> = (0..n).map(|i| Shard::new(i, n)).collect();
-    let aof_cfg = persist::aof::AofConfig::from_args(arg_value).unwrap_or_else(|e| fatal(e));
-    // With appendonly on, existing AOF files are the source of truth and the snapshot is ignored.
-    let aof_exists = aof_cfg.enabled && aof_cfg.check_layout(n).unwrap_or_else(|e| fatal(e));
-    if aof_exists {
-        load_aofs(&mut shards, &aof_cfg);
-    }
-    let snap_path = snap.path();
-    let mut from_snapshot = false;
-    if !aof_exists && snap_path.exists() {
-        let recs = persist::snapshot::read_file(&snap_path).unwrap_or_else(|e| fatal(e));
-        from_snapshot = !recs.is_empty();
-        eprintln!(
-            "rudis: loaded {} keys from {}",
-            recs.len(),
-            snap_path.display()
-        );
-        for (db, k, e) in recs {
-            shards[shard_of(&k, n)].dbs[db].insert(&k, e.value, e.expire_at);
-        }
-    }
+    let aof_cfg = AofConfig::from_args(arg_value).unwrap_or_else(|e| fatal(e));
     if aof_cfg.enabled {
-        for s in &mut shards {
-            s.enable_aof(aof_cfg.clone())?;
-            if from_snapshot {
-                // Seed new AOF files with whatever the snapshot loaded.
-                s.rewrite_aof();
-            }
-        }
+        std::fs::create_dir_all(&aof_cfg.dir)?;
+        setup_aof(&mut shards, &aof_cfg, &snap);
+    } else {
+        load_snapshot(&mut shards, &snap, true);
     }
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;

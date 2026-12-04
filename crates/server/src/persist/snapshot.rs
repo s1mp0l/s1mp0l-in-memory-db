@@ -17,6 +17,10 @@
 //! "bytes" = u32 length + data. The set representation is kept so a round trip is exact.
 //!
 //! Writing goes through `atomic_write`: temp file, `sync_all`, `rename`, fsync of the directory.
+//!
+//! Stage 10: BGSAVE and BGREWRITEAOF write the same format, one file per shard, from blocks of
+//! records streamed by the shards (`PartWriter`); `dbfilename` then holds a manifest naming
+//! the parts (`persist::manifest`). `read_any` loads either form.
 
 use crate::db::{Db, Entry, NUM_DBS, SetRepr, Value};
 use bytes::Bytes;
@@ -299,6 +303,69 @@ pub fn atomic_write(
     res
 }
 
+/// A snapshot file written from blocks of records as they arrive (stage 10 writer thread).
+/// `finish` completes it (EOF marker, CRC, `sync_all`); the caller makes it visible (a
+/// manifest names it) only after that.
+pub struct PartWriter {
+    w: CrcWriter<BufWriter<File>>,
+    bytes: u64,
+}
+
+impl PartWriter {
+    pub fn create(path: &Path) -> io::Result<PartWriter> {
+        let mut w = CrcWriter {
+            inner: BufWriter::with_capacity(256 * 1024, File::create(path)?),
+            crc: Crc::new(),
+        };
+        write_header(&mut w)?;
+        Ok(PartWriter { w, bytes: 12 })
+    }
+
+    /// Append serialized records (`serialize_entry` output).
+    pub fn write(&mut self, records: &[u8]) -> io::Result<()> {
+        self.bytes += records.len() as u64;
+        self.w.write_all(records)
+    }
+
+    /// Returns the file size.
+    pub fn finish(mut self) -> io::Result<u64> {
+        write_eof(&mut self.w)?;
+        let crc = self.w.crc.finish();
+        self.w.inner.write_all(&crc.to_le_bytes())?;
+        self.w.inner.flush()?;
+        self.w.inner.get_ref().sync_all()?;
+        Ok(self.bytes + 5)
+    }
+}
+
+/// Read what `path` (the `dbfilename`) names: a snapshot file (SAVE), or a manifest listing one
+/// snapshot file per shard (BGSAVE); every file is verified. `Ok(None)`: no such file.
+pub fn read_any(path: &Path) -> Result<Option<Vec<Record>>, String> {
+    let head = match File::open(path) {
+        Ok(mut f) => {
+            let mut b = Vec::new();
+            (&mut f)
+                .take(super::manifest::SNAP_MAGIC.len() as u64)
+                .read_to_end(&mut b)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            b
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
+    if head != super::manifest::SNAP_MAGIC.as_bytes() {
+        return read_file(path).map(Some);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut all = Vec::new();
+    for p in super::manifest::parse_snapshot_manifest(path, &text)? {
+        all.extend(read_file(&dir.join(p))?);
+    }
+    Ok(Some(all))
+}
+
 /// SAVE: synchronous snapshot of `dbs` to `path` (expired keys are skipped).
 pub fn save(path: &Path, dbs: &[&Db]) -> io::Result<()> {
     atomic_write(path, |w| write_snapshot(w, dbs))
@@ -429,6 +496,7 @@ pub fn deserialize_entry(r: &mut impl Read) -> io::Result<Option<Record>> {
             value,
             expire_at,
             lru: 0,
+            version: 0,
         },
     )))
 }

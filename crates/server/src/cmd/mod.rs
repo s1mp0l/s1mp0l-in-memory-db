@@ -100,8 +100,8 @@ impl ClientState {
 pub enum Effect {
     /// Empty every database (FLUSHALL); `lazy`: hand the tables to the background thread.
     FlushAll { lazy: bool },
-    /// BGREWRITEAOF: compact the append-only file.
-    RewriteAof,
+    /// BGSAVE / BGREWRITEAOF with one shard (prepared by the handler): start the snapshot.
+    StartSnapshot(crate::persist::job::Target),
     /// Append `data` to another client's output (PUBLISH).
     Send { client: usize, data: Bytes },
 }
@@ -466,6 +466,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("function", -2, A, NOKEY, server::function),
     spec("hello", -1, CmdFlags::empty(), NOKEY, server::hello),
     spec("bgrewriteaof", 1, A, NOKEY, aofcmd::bgrewriteaof),
+    spec("bgsave", -1, A, NOKEY, aofcmd::bgsave),
+    spec("lastsave", 1, R, NOKEY, aofcmd::lastsave),
     spec("memory", -2, R, NOKEY, server::memory),
     // transactions
     spec("multi", 1, TX, NOKEY, tx::multi),

@@ -19,6 +19,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const CRON_INTERVAL: Duration = Duration::from_millis(100);
 /// Jobs run back to back before the shard loop flushes the AOF and releases their replies.
 const MAX_BATCH: usize = 256;
+/// Time given to one portion of a running snapshot walk between batches of client commands.
+const SNAPSHOT_SLICE: Duration = Duration::from_micros(500);
 
 /// Work for a shard, run on its thread. The closure sends its own reply (see `submit`).
 pub type ShardFn = Box<dyn FnOnce(&mut Shard) + Send>;
@@ -384,15 +386,16 @@ fn sleep_until_ms(deadline_ms: Option<u64>, now_ms: u64) -> impl Future<Output =
 }
 
 /// The shard loop: run closures from other threads in batches (then write the AOF and send
-/// the replies), the cron tick, and blocked-client timeouts.
+/// the replies), the cron tick, blocked-client timeouts, and portions of a running snapshot
+/// (stage 10) interleaved with all of that.
 async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
     let queued = Arc::clone(&router.shards[router.id].queued);
     let mut cron = tokio::time::interval(CRON_INTERVAL);
     cron.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let (deadline, now) = {
+        let (deadline, now, snapshot) = {
             let s = router.local.borrow();
-            (s.next_block_deadline(), s.now_ms())
+            (s.next_block_deadline(), s.now_ms(), s.snapshot_active())
         };
         tokio::select! {
             job = rx.recv() => {
@@ -420,6 +423,11 @@ async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
                 s.timeout_blocked();
             }
             _ = router.wake_loop.notified() => {}
+            // A running snapshot: one portion of the walk, then let the connection tasks of
+            // this thread (fast-path commands) and queued jobs run before the next one.
+            _ = tokio::task::yield_now(), if snapshot => {
+                router.local.borrow_mut().snapshot_step(SNAPSHOT_SLICE);
+            }
         }
     }
 }

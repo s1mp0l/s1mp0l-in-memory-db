@@ -27,6 +27,7 @@ use crate::cmd::{
 };
 use crate::db::{Db, NUM_DBS};
 use crate::evict::ERR_OOM;
+use crate::persist::job::{self, Kind};
 use crate::persist::snapshot;
 use crate::shard::KeyState;
 use crate::shard::{Exec, Oom, shard_of};
@@ -81,6 +82,7 @@ const GLOBAL: &[&str] = &[
     "randomkey",
     "info",
     "save",
+    "bgsave",
     "bgrewriteaof",
     "publish",
     "pubsub",
@@ -907,9 +909,8 @@ impl Router {
                 })
             }
             "save" => return self.save(out).await,
-            "bgrewriteaof" => self.all(|s| s.rewrite_aof()).await.map(|_| {
-                out.simple("Background append only file rewriting started");
-            }),
+            "bgrewriteaof" => return self.bg_job(Kind::Rewrite, &argv, out).await,
+            "bgsave" => return self.bg_job(Kind::Save, &argv, out).await,
             "publish" => {
                 let (ch, msg) = (argv[1].clone(), argv[2].clone());
                 self.all(move |s| s.publish(&ch, &msg))
@@ -995,6 +996,10 @@ impl Router {
     /// shard threads (on this thread when inside a cross-shard transaction: the barrier section
     /// must not wait; the file is then a point-in-time image).
     async fn save(&self, out: &mut BytesMut) -> Step {
+        if let Err(e) = job::check_idle_for_save() {
+            out.error(&e);
+            return Step::Done;
+        }
         let Some(parts) = self.all(|s| snapshot::serialize_dbs(&s.dbs)).await else {
             return Step::Closed;
         };
@@ -1006,13 +1011,86 @@ impl Router {
             tokio::task::spawn_blocking(write).await
         };
         match res {
-            Ok(Ok(())) => out.simple("OK"),
+            Ok(Ok(())) => {
+                job::after_save();
+                out.simple("OK")
+            }
             Ok(Err(e)) => out.error(&format!(
                 "ERR snapshot failed: {}",
                 e.to_string().replace(['\r', '\n'], " ")
             )),
             Err(e) => out.error(&format!("ERR snapshot failed: {e}")),
         }
+        Step::Done
+    }
+
+    /// BGSAVE / BGREWRITEAOF with several shards (stage 10). The job is prepared off the shard
+    /// threads (file names; for a rewrite, the new incr files listed in the manifest), then
+    /// every shard takes its cut under the global barrier: the snapshot is one point in time
+    /// across shards. Inside a cross-shard EXEC (the barrier is already held) each shard
+    /// starts right after the transaction instead (at its next flush), so the cut and the AOF
+    /// switch never split a transaction; the cuts are then not simultaneous.
+    async fn bg_job(&self, kind: Kind, argv: &[Bytes], out: &mut BytesMut) -> Step {
+        if kind == Kind::Save
+            && (argv.len() > 2 || (argv.len() == 2 && !argv[1].eq_ignore_ascii_case(b"SCHEDULE")))
+        {
+            out.error("ERR syntax error");
+            return Step::Done;
+        }
+        let n = self.n;
+        let prepare = move || match kind {
+            Kind::Save => job::prepare_save(n).map(Some),
+            Kind::Rewrite => job::prepare_rewrite(n),
+        };
+        let prepared = if self.in_barrier() {
+            prepare()
+        } else {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .unwrap_or_else(|e| Err(format!("ERR {e}")))
+        };
+        let reply = match kind {
+            Kind::Save => "Background saving started",
+            Kind::Rewrite => "Background append only file rewriting started",
+        };
+        let targets = match prepared {
+            Err(e) => {
+                out.error(&e);
+                return Step::Done;
+            }
+            Ok(None) => {
+                eprintln!("rudis: BGREWRITEAOF ignored: appendonly is off");
+                out.simple(reply);
+                return Step::Done;
+            }
+            Ok(Some(t)) => t,
+        };
+        if self.in_barrier() {
+            for (i, t) in targets.into_iter().enumerate() {
+                if self
+                    .submit(i, move |s| s.request_snapshot(t))
+                    .now()
+                    .is_none()
+                {
+                    return Step::Closed;
+                }
+            }
+        } else {
+            let Some(g) = self.barrier().await else {
+                // Shutting down: the shards that never start leave the job unfinished; the
+                // process is exiting anyway.
+                return Step::Closed;
+            };
+            let mut ok = true;
+            for (i, t) in targets.into_iter().enumerate() {
+                ok &= self.submit(i, move |s| s.start_snapshot(t)).now().is_some();
+            }
+            ok &= self.release(g).await;
+            if !ok {
+                return Step::Closed;
+            }
+        }
+        out.simple(reply);
         Step::Done
     }
 

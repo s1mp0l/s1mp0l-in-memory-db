@@ -2,7 +2,6 @@
 //! file is replayed through the normal command dispatch; BGREWRITEAOF compacts it.
 
 use super::bg::{self, Task};
-use super::snapshot::atomic_write;
 use crate::clock::Clock;
 use crate::cmd::{ClientState, PubSub, format_score, run_command};
 use crate::db::{Db, SetRepr, Value};
@@ -155,12 +154,6 @@ pub struct Aof {
     multi_mark: Option<(usize, usize)>,
 }
 
-pub struct RewriteStats {
-    pub keys: u64,
-    pub bytes: u64,
-    pub elapsed: Duration,
-}
-
 fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
@@ -263,47 +256,24 @@ impl Aof {
         }
     }
 
-    /// BGREWRITEAOF, simple version: the caller (the event loop) is paused while this runs.
-    /// Writes the minimal command set that rebuilds `dbs` to a temp file, then atomically
-    /// replaces the AOF and switches the live handle to it.
-    pub fn rewrite(&mut self, dbs: &[Db]) -> io::Result<RewriteStats> {
-        let start = Instant::now();
-        let path = self.path.clone();
-        let mut keys = 0;
-        let mut bytes = 0;
-        atomic_write(&path, |w| {
-            let mut scratch = Vec::new();
-            for (i, db) in dbs.iter().enumerate() {
-                let mut selected = false;
-                for (k, e) in db.live_entries() {
-                    if !selected {
-                        encode_command(&mut scratch, &[&b"SELECT"[..], i.to_string().as_bytes()]);
-                        selected = true;
-                    }
-                    keys += 1;
-                    rewrite_entry(&mut scratch, k, &e.value, e.expire_at);
-                    if scratch.len() >= 64 * 1024 {
-                        bytes += scratch.len() as u64;
-                        w.write_all(&scratch)?;
-                        scratch.clear();
-                    }
-                }
-            }
-            bytes += scratch.len() as u64;
-            w.write_all(&scratch)
-        })?;
-        // Everything queued so far is already part of the rewritten file.
-        self.buf.clear();
+    /// BGREWRITEAOF started (stage 10): write what is queued to the current file, then append
+    /// to `path` from now on (an incr file the manifest already lists). The old file is fsynced
+    /// in the background: it stays part of the state until the rewrite commits.
+    pub fn switch(&mut self, path: PathBuf) -> io::Result<()> {
+        let file = open_append(&path)?;
+        // A group in progress keeps its start, now at the head of the empty buffer (the start
+        // happens outside groups; see `Shard::start_snapshot`).
+        let mark = self.multi_mark.map(|(_, f)| f);
+        self.flush();
+        if self.cfg.fsync != FsyncPolicy::No {
+            bg::submit_global(Task::Fsync(Arc::clone(&self.file)));
+        }
+        self.file = Arc::new(file);
+        self.path = path;
         self.cur_db = None;
-        // A group in progress is now part of the rewritten file.
-        self.multi_mark = None;
-        self.file = Arc::new(open_append(&path)?);
         self.unsynced = false;
-        Ok(RewriteStats {
-            keys,
-            bytes,
-            elapsed: start.elapsed(),
-        })
+        self.multi_mark = mark.map(|f| (0, f));
+        Ok(())
     }
 }
 
@@ -473,6 +443,31 @@ pub fn load(path: &Path, dbs: &mut [Db], clock: &dyn Clock) -> Result<LoadStats,
         file.sync_all().map_err(io_err)?;
     }
     Ok(stats)
+}
+
+/// Load one shard of a multi-part AOF (`persist::manifest`): the base snapshot, then every incr
+/// file in order. Returns the keys of the base and the stats of the incr files.
+pub fn load_shard(
+    dir: &Path,
+    files: &super::manifest::ShardFiles,
+    dbs: &mut [Db],
+    clock: &dyn Clock,
+) -> Result<(usize, LoadStats), String> {
+    let mut keys = 0;
+    if let Some(b) = &files.base {
+        let recs = super::snapshot::read_file(&dir.join(b))?;
+        keys = recs.len();
+        for (i, k, e) in recs {
+            dbs[i].insert(&k, e.value, e.expire_at);
+        }
+    }
+    let mut total = LoadStats::default();
+    for f in &files.incrs {
+        let st = load(&dir.join(f), dbs, clock)?;
+        total.commands += st.commands;
+        total.truncated += st.truncated;
+    }
+    Ok((keys, total))
 }
 
 fn set_now(dbs: &mut [Db], clock: &dyn Clock) {

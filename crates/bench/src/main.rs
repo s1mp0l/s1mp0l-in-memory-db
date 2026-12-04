@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! loadgen [--port 6379] [--clients 200] [--threads 2] [--pipeline 1] [--seconds 5]
-//!         [--keys 100000] [--value 16] [--mode setget|hop] [--shards N]
+//!         [--keys 100000] [--value 16] [--mode setget|hop|fill|probe] [--shards N]
+//!         [--job BGSAVE] [--job-at 2]
 //! ```
 //!
 //! - `setget` (default): `--clients` connections spread over `--threads` client threads. Each
@@ -31,6 +32,9 @@ struct Args {
     value: usize,
     mode: String,
     shards: usize,
+    /// `probe`: command started on a second connection at `job_at` seconds.
+    job: String,
+    job_at: f64,
 }
 
 fn parse_args() -> Args {
@@ -44,6 +48,8 @@ fn parse_args() -> Args {
         value: 16,
         mode: "setget".into(),
         shards: 1,
+        job: "BGSAVE".into(),
+        job_at: 2.0,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut it = argv.iter();
@@ -59,6 +65,8 @@ fn parse_args() -> Args {
             "--value" => a.value = v.parse().expect("value"),
             "--mode" => a.mode = v.clone(),
             "--shards" => a.shards = v.parse().expect("shards"),
+            "--job" => a.job = v.clone(),
+            "--job-at" => a.job_at = v.parse().expect("job-at"),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -251,6 +259,148 @@ fn main() {
     match a.mode.as_str() {
         "setget" => setget(&a),
         "hop" => hop(&a),
+        "fill" => fill(&a),
+        "probe" => probe(&a),
         m => panic!("unknown mode {m}"),
     }
+}
+
+fn fill(a: &Args) {
+    let (mut w, mut r) = connect(a.port);
+    let mut line = Vec::new();
+    let mut req = Vec::new();
+    let value = vec![b'x'; a.value];
+    let start = Instant::now();
+    let mut i = 0u64;
+    while i < a.keys {
+        req.clear();
+        let end = (i + 1000).min(a.keys);
+        for k in i..end {
+            encode(
+                &mut req,
+                &[b"SET", format!("key:{k:012}").as_bytes(), &value],
+            );
+        }
+        w.write_all(&req).unwrap();
+        for _ in i..end {
+            read_reply(&mut r, &mut line).unwrap();
+        }
+        i = end;
+    }
+    println!(
+        "filled {} keys in {:.1} s",
+        a.keys,
+        start.elapsed().as_secs_f64()
+    );
+}
+
+/// Send one command, return the whole reply when it is a bulk string (INFO), else the line.
+fn call(w: &mut TcpStream, r: &mut BufReader<TcpStream>, args: &[&[u8]]) -> String {
+    let mut req = Vec::new();
+    encode(&mut req, args);
+    w.write_all(&req).unwrap();
+    let mut line = Vec::new();
+    r.read_until(b'\n', &mut line).unwrap();
+    if line.first() == Some(&b'$') {
+        let n: usize = std::str::from_utf8(&line[1..line.len() - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; n + 2];
+        std::io::Read::read_exact(r, &mut body).unwrap();
+        return String::from_utf8_lossy(&body[..n]).into_owned();
+    }
+    String::from_utf8_lossy(&line).trim_end().to_string()
+}
+
+fn info_field(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}:")))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn probe(a: &Args) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, keys, seconds) = (a.port, a.keys, a.seconds);
+    let t0 = Instant::now();
+    let prober = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut w, mut r) = connect(port);
+            let mut rng = Rng(0x1234_5678_9abc_def1);
+            let mut line = Vec::new();
+            let mut req = Vec::new();
+            let mut lat: Vec<(Duration, Duration)> = Vec::new();
+            while !stop.load(Ordering::Relaxed) && t0.elapsed().as_secs_f64() < seconds {
+                req.clear();
+                let key = format!("key:{:012}", rng.next() % keys);
+                encode(&mut req, &[b"GET", key.as_bytes()]);
+                let s = Instant::now();
+                w.write_all(&req).unwrap();
+                read_reply(&mut r, &mut line).unwrap();
+                lat.push((s - t0, s.elapsed()));
+            }
+            lat
+        })
+    };
+    let (mut w, mut r) = connect(port);
+    let base_mem = info_field(&call(&mut w, &mut r, &[b"INFO"]), "used_memory").unwrap_or(0);
+    std::thread::sleep(Duration::from_secs_f64(a.job_at));
+    let job_start = t0.elapsed();
+    let mut job_end = job_start;
+    let mut peak = base_mem;
+    if a.job != "NONE" {
+        let reply = call(&mut w, &mut r, &[a.job.as_bytes()]);
+        println!(
+            "{} -> {reply} after {:.1} ms",
+            a.job,
+            (t0.elapsed() - job_start).as_secs_f64() * 1e3
+        );
+        loop {
+            let info = call(&mut w, &mut r, &[b"INFO"]);
+            peak = peak.max(info_field(&info, "used_memory").unwrap_or(0));
+            let busy = info_field(&info, "rdb_bgsave_in_progress") == Some(1)
+                || info_field(&info, "aof_rewrite_in_progress") == Some(1);
+            if !busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        job_end = t0.elapsed();
+    }
+    let lat = prober.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let report = |name: &str, from: Duration, to: Duration| {
+        let mut v: Vec<Duration> = lat
+            .iter()
+            .filter(|(at, d)| *at + *d >= from && *at < to)
+            .map(|(_, d)| *d)
+            .collect();
+        if v.is_empty() {
+            return;
+        }
+        let n = v.len();
+        let over = |ms: u64| v.iter().filter(|d| **d > Duration::from_millis(ms)).count();
+        let (o10, o100) = (over(10), over(100));
+        let p99 = percentile(&mut v, 0.99);
+        let p999 = percentile(&mut v, 0.999);
+        let max = *v.last().unwrap();
+        println!(
+            "{name:7} {n:8} GETs, p99 {:.3} ms, p99.9 {:.3} ms, max {:.2} ms, >10 ms: {o10}, >100 ms: {o100}",
+            p99.as_secs_f64() * 1e3,
+            p999.as_secs_f64() * 1e3,
+            max.as_secs_f64() * 1e3,
+        );
+    };
+    println!(
+        "job {} lasted {:.0} ms; used_memory before {:.1} MB, peak during {:.1} MB (+{:.1} MB)",
+        a.job,
+        (job_end - job_start).as_secs_f64() * 1e3,
+        base_mem as f64 / 1e6,
+        peak as f64 / 1e6,
+        (peak.saturating_sub(base_mem)) as f64 / 1e6
+    );
+    report("before", Duration::ZERO, job_start);
+    report("during", job_start, job_end);
+    report("after", job_end, Duration::from_secs_f64(seconds));
 }

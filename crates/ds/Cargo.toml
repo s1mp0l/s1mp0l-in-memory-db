@@ -8,6 +8,7 @@ bytes = "1"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+hashbrown = { version = "0.17", default-features = false }
 proptest = "1"
 
 [[bench]]
@@ -16,4 +17,8 @@ harness = false
 
 [[bench]]
 name = "zrank"
+harness = false
+
+[[bench]]
+name = "dash"
 harness = false

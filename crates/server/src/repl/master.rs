@@ -152,7 +152,6 @@ pub async fn serve(
                         held = Vec::new();
                         snap = None;
                         sync_guard.take();
-                        reg.set_online(start);
                     }
                 }
                 // Every shard stopped before finishing (shutting down).

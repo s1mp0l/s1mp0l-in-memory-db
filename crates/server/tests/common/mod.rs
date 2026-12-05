@@ -78,6 +78,12 @@ fn free_port() -> u16 {
 }
 
 impl TestServer {
+    /// Process id (tests stop and resume the server with signals).
+    #[allow(dead_code)]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     #[allow(dead_code)] // not every test binary starts a plain server
     pub fn start() -> Self {
         Self::start_with(&[])

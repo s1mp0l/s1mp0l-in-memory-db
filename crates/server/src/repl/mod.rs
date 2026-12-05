@@ -237,15 +237,19 @@ impl Registration {
         Registration(id)
     }
 
+    /// A partial resync: the replica is in the stream and has applied it up to `ack`.
     pub fn set_online(&self, ack: u64) {
         if let Some(r) = state().replicas.get_mut(&self.0) {
             r.online = true;
-            r.ack = r.ack.max(ack);
+            r.ack = ack;
         }
     }
 
+    /// `REPLCONF ACK`: the replica applied the stream up to `off` (the first one after a full
+    /// sync means it loaded the snapshot).
     pub fn ack(&self, off: u64) {
         if let Some(r) = state().replicas.get_mut(&self.0) {
+            r.online = true;
             r.ack = off;
             r.last_ack = Instant::now();
         }

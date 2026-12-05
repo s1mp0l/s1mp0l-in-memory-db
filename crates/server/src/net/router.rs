@@ -4,16 +4,21 @@
 //! - Commands whose keys all belong to one shard run there as a whole, with the client state
 //!   moved along (fast path without a channel when it is this thread's shard). This covers
 //!   every single-key command, blocking commands on one shard, WATCH and EXEC of a
-//!   single-shard transaction, and multi-key commands whose keys happen to share a shard.
-//! - `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per shard,
-//!   sent in parallel and merged in argument order (`MSET` is not atomic across shards).
+//!   single-shard transaction, and multi-key commands whose keys happen to share a shard. If a
+//!   cross-shard transaction holds a conflicting intent on one of the keys, the shard answers
+//!   `Exec::Locked` and the command is scheduled as a transaction of that shard (stage 11A).
+//! - Stage 11A, cross-shard transactions (`txn.rs`, `Router::tx_begin`): `MGET`, `MSET`, `DEL`,
+//!   `UNLINK`, `EXISTS` with keys on several shards (one sub-command per shard, sent in
+//!   parallel, merged in argument order; the hop also releases the transaction), other
+//!   multi-key commands (copied to a scratch keyspace, run, written back), `EXEC` of a
+//!   transaction spanning shards, and blocking commands whose keys span shards (they wait on
+//!   every shard involved and retry as a transaction when one of them has data). All atomic.
 //! - Global commands (`DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`, `SCAN`, `RANDOMKEY`, `INFO`,
-//!   `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `PUBSUB`) run on every shard and are merged.
-//! - Everything else that spans shards runs under the global barrier (`Router::barrier`: every
-//!   other shard is parked, this thread does not yield): other multi-key commands (copied to a
-//!   scratch keyspace, run, written back), `EXEC` of a transaction spanning shards or queueing
-//!   a server-wide command, and blocking commands whose keys span shards (they wait on every
-//!   shard involved and retry under the barrier when one of them has data).
+//!   `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `PUBLISH`, `PUBSUB`) run on every shard and are merged.
+//!   `FLUSHDB`, `FLUSHALL`, `SAVE`, the cut of `BGSAVE` / `BGREWRITEAOF`, and `EXEC` of a
+//!   transaction queueing a server-wide command run under the global barrier
+//!   (`Router::barrier`: a global transaction, then every other shard is parked and this
+//!   thread does not yield).
 //! - Pipelines: consecutive single-shard commands already parsed are sent as one message per
 //!   shard (`dispatch_next`); replies are reassembled in the original order.
 //!
@@ -1132,16 +1137,31 @@ impl Router {
         Step::Done
     }
 
-    /// SAVE: every shard serializes its records (in parallel, each at its own instant: the
-    /// file is not a point-in-time image across shards), then the file is written off the
-    /// shard threads (on this thread when inside a cross-shard transaction: the barrier section
-    /// must not wait; the file is then a point-in-time image).
+    /// SAVE: every shard serializes its records under the global barrier (one point in time;
+    /// stage 11A, before that each shard at its own instant), then the file is written off the
+    /// shard threads (on this thread when inside a transaction holding the barrier: the section
+    /// must not wait).
     async fn save(&self, out: &mut BytesMut) -> Step {
         if let Err(e) = job::check_idle_for_save() {
             out.error(&e);
             return Step::Done;
         }
-        let Some(parts) = self.all(|s| snapshot::serialize_dbs(&s.dbs)).await else {
+        let serialize = |s: &mut crate::shard::Shard| snapshot::serialize_dbs(&s.dbs);
+        // Under the global barrier: one point in time across shards, and no transaction is
+        // halfway through its keys (stage 11A).
+        let parts = if self.in_barrier() {
+            self.all(serialize).await
+        } else {
+            let Some(g) = self.barrier().await else {
+                return Step::Closed;
+            };
+            let parts = run_now(self.all(serialize));
+            if !self.release(g).await {
+                return Step::Closed;
+            }
+            parts
+        };
+        let Some(parts) = parts else {
             return Step::Closed;
         };
         let path = snapshot::config().path();

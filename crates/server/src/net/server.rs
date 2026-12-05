@@ -181,9 +181,13 @@ impl Router {
     /// Take the global barrier: pause every other shard (each one's thread runs only the jobs
     /// this thread sends on its park channel) and keep this thread's shard to ourselves by
     /// not yielding until `release`. Only one thread holds the barrier at a time (a global
-    /// lock taken first), so two barriers never wait for each other. `None`: shutting down.
+    /// lock taken first), so two barriers never wait for each other. Before parking it takes a
+    /// global transaction on every shard (stage 11A), so no cross-shard transaction is halfway
+    /// through its hops while the shards are parked. `None`: shutting down.
     ///
-    /// Between `barrier` and `release` the caller must not wait on anything else: run the
+    /// Used only where the whole keyspace is needed at one instant: FLUSHDB / FLUSHALL, SAVE,
+    /// the cut of BGSAVE / BGREWRITEAOF, and EXEC of a transaction queueing a server-wide
+    /// command. Between `barrier` and `release` the caller must not wait on anything else: run the
     /// section with `run_now`, which checks that.
     pub async fn barrier(&self) -> Option<BarrierGuard> {
         assert!(!self.in_barrier(), "the barrier is not reentrant");

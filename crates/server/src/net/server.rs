@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -94,6 +94,8 @@ pub struct Router {
     parked: Parked,
     /// Running the queued commands of a cross-shard transaction (under the barrier).
     pub in_tx: Cell<bool>,
+    /// This router itself (tasks started by a command, such as the replication link, hold it).
+    pub me: Weak<Router>,
 }
 
 /// The result of a hop: computed in place (local shard) or on its way from another thread.
@@ -452,7 +454,7 @@ pub fn run_thread(
     let n = shard.n;
     local.block_on(&rt, async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let router = Rc::new(Router {
+        let router = Rc::new_cyclic(|me| Router {
             id,
             n,
             local: Rc::new(RefCell::new(shard)),
@@ -460,8 +462,20 @@ pub fn run_thread(
             wake_loop: Rc::new(Notify::new()),
             parked: Rc::new(RefCell::new(None)),
             in_tx: Cell::new(false),
+            me: me.clone(),
         });
         tokio::task::spawn_local(accept_loop(listener, Rc::clone(&router)));
+        // `--replicaof`: the link task runs on the first shard thread.
+        if id == 0
+            && let Some((epoch, host, port)) = crate::repl::take_initial()
+        {
+            tokio::task::spawn_local(crate::repl::replica::run(
+                Rc::clone(&router),
+                epoch,
+                host,
+                port,
+            ));
+        }
         shard_loop(&router, rx).await;
         Ok::<(), io::Error>(())
     })

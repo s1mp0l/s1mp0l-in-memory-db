@@ -188,6 +188,17 @@ const SAMPLE: usize = 20;
 /// The clock is read once per this many sample rounds.
 const CLOCK_CHECK_EVERY: u32 = 16;
 
+/// How a database treats keys whose TTL passed (stage 11C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expiry {
+    /// Lazy and active expiry delete them (logged as `DEL`).
+    Normal,
+    /// Replica, client reads: they look absent but stay (the master's `DEL` removes them).
+    Hide,
+    /// Replica, applying the master's stream: they are live.
+    Ignore,
+}
+
 /// What a blocked client waits for: a non-empty value of this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
@@ -230,6 +241,8 @@ pub struct Db {
     pub del_log: Vec<Bytes>,
     /// Version stamped on entries created (and, while a snapshot runs, changed) from now on.
     version: u64,
+    /// How expired keys are treated (stage 11C: a replica never deletes them itself).
+    expiry: Expiry,
     /// The running snapshot, if any.
     snap: Option<Box<DbSnap>>,
 }
@@ -257,6 +270,7 @@ impl Db {
             del_log: Vec::new(),
             version: 0,
             snap: None,
+            expiry: Expiry::Normal,
         }
     }
 
@@ -393,7 +407,34 @@ impl Db {
     }
 
     fn is_expired(&self, e: &Entry) -> bool {
-        e.expire_at.is_some_and(|t| self.now > t)
+        self.expiry != Expiry::Ignore && e.expire_at.is_some_and(|t| self.now > t)
+    }
+
+    /// Stage 11C: this database belongs to a replica (`true`) or a master again. A replica
+    /// hides logically expired keys from reads but never deletes them: the master sends `DEL`.
+    pub fn set_replica(&mut self, on: bool) {
+        self.expiry = if on { Expiry::Hide } else { Expiry::Normal };
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.expiry != Expiry::Normal
+    }
+
+    /// On a replica, for the command about to run: a write (from the master's stream) sees
+    /// every key as live, like Redis applying its master's stream; a read hides expired keys.
+    pub fn set_expiry_ignored(&mut self, ignore: bool) {
+        if self.expiry != Expiry::Normal {
+            self.expiry = if ignore {
+                Expiry::Ignore
+            } else {
+                Expiry::Hide
+            };
+        }
+    }
+
+    /// Expiry is not applied at all (a replica applying its master's stream).
+    pub fn expiry_ignored(&self) -> bool {
+        self.expiry == Expiry::Ignore
     }
 
     /// Lazy expiry: step 1 decides (the shared borrow of the entry ends), step 2 deletes.
@@ -401,7 +442,9 @@ impl Db {
         if !self.expires.is_empty() {
             let expired = self.dict.peek(key).is_some_and(|e| self.is_expired(e));
             if expired {
-                self.expire_remove(key);
+                if self.expiry == Expiry::Normal {
+                    self.expire_remove(key);
+                }
                 return None;
             }
         }
@@ -844,7 +887,9 @@ impl Db {
             if !self.is_expired(e) {
                 return Some(k);
             }
-            self.expire_remove(&k);
+            if self.expiry == Expiry::Normal {
+                self.expire_remove(&k);
+            }
         }
         None
     }
@@ -859,6 +904,9 @@ impl Db {
     /// while more than 10% of the sample was expired. Stops at `deadline` (clock read once
     /// every `CLOCK_CHECK_EVERY` rounds). Returns the number of deleted keys.
     pub fn active_expire(&mut self, deadline: Instant) -> usize {
+        if self.expiry != Expiry::Normal {
+            return 0;
+        }
         let mut deleted = 0;
         let mut rounds = 0u32;
         loop {

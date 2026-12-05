@@ -28,8 +28,13 @@ const MAX_QUEUE: usize = 1024;
 /// Client ids are unique across threads (blocking queues and WATCH lists use them).
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// A fresh client id (also for the replica's pseudo-clients).
+pub fn next_client_id() -> usize {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub async fn serve(mut stream: TcpStream, r: Rc<Router>) {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_client_id();
     let (tx, mut push_rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
     r.local
@@ -91,6 +96,12 @@ async fn run(
                 break;
             }
             while !queue.is_empty() {
+                if queue.front().is_some_and(|a| is_psync(a)) {
+                    // A replica (stage 11C): this connection becomes its stream.
+                    write_out(stream, r, &mut out).await?;
+                    let argv = queue.pop_front().expect("checked");
+                    return crate::repl::master::serve(stream, r, argv, &mut inbuf).await;
+                }
                 match r.dispatch_next(client, &mut queue, &mut out).await {
                     Step::Done => {}
                     Step::Closed => return Ok(()),
@@ -191,4 +202,9 @@ async fn run(
             }
         }
     }
+}
+
+/// `PSYNC replid offset [port]`: the connection belongs to a replica from now on.
+fn is_psync(argv: &[Bytes]) -> bool {
+    argv.len() >= 3 && argv[0].eq_ignore_ascii_case(b"PSYNC")
 }

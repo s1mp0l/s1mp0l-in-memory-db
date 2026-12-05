@@ -193,7 +193,7 @@ pub fn getex(ctx: &mut Ctx, argv: &[Bytes]) {
     };
     ctx.out.bulk(&v);
     if let Some(w) = when {
-        if w <= now {
+        if w <= now && !ctx.db.expiry_ignored() {
             ctx.db.remove(&argv[1]);
             ctx.propagate(argv_of(&[b"DEL", &argv[1]]));
         } else {

@@ -5,6 +5,7 @@ mod expire;
 mod hash;
 pub mod keys;
 mod list;
+mod replcmd;
 pub mod pubsub;
 pub mod server;
 mod set;
@@ -85,6 +86,9 @@ pub struct ClientState {
     /// Stage 11A: the commands run as part of this transaction, which already holds intents on
     /// their keys (they skip the intent check; what they log goes to its AOF group).
     pub tx: Option<u64>,
+    /// Stage 11C: the replica's pseudo-client applying its master's stream (writes allowed on a
+    /// replica).
+    pub master: bool,
 }
 
 impl ClientState {
@@ -472,6 +476,14 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("bgsave", -1, A, NOKEY, aofcmd::bgsave),
     spec("lastsave", 1, R, NOKEY, aofcmd::lastsave),
     spec("memory", -2, R, NOKEY, server::memory),
+    // replication (stage 11C; served by the router, see `repl`)
+    spec("replicaof", 3, A, NOKEY, replcmd::not_here),
+    spec("slaveof", 3, A, NOKEY, replcmd::not_here),
+    spec("role", 1, A, NOKEY, replcmd::not_here),
+    spec("wait", 3, A, NOKEY, replcmd::not_here),
+    spec("psync", -3, A, NOKEY, replcmd::not_here),
+    spec("replconf", -1, A, NOKEY, replcmd::not_here),
+    spec("replflush", -4, W, NOKEY, replcmd::replflush),
     // transactions
     spec("multi", 1, TX, NOKEY, tx::multi),
     spec("exec", 1, TX, NOKEY, tx::exec_outside_dispatch),
@@ -576,6 +588,13 @@ impl Runner<'_> {
         argv: &[Bytes],
     ) {
         let dbi = client.db;
+        // Stage 11C, on a replica: writes come only from the master's stream and see expired
+        // keys as live (the master decides when they go); reads hide them.
+        let replica = self.dbs[0].is_replica();
+        if replica {
+            let ignore = spec.flags.contains(CmdFlags::WRITE);
+            self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(ignore));
+        }
         let (before, rest) = self.dbs.split_at_mut(dbi);
         let (db, after) = rest.split_first_mut().expect("db index in range");
         let mut ctx = Ctx {
@@ -592,6 +611,9 @@ impl Runner<'_> {
         };
         (spec.handler)(&mut ctx, argv);
         let (dirty, rewrite, effects) = (ctx.dirty, ctx.rewrite.take(), ctx.effects);
+        if replica {
+            self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(false));
+        }
         for e in effects {
             match e {
                 Effect::FlushAll { lazy } => self.dbs.iter_mut().for_each(|d| {

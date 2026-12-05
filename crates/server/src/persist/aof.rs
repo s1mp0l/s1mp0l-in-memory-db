@@ -174,9 +174,12 @@ impl LogBuf {
 
 pub struct Aof {
     cfg: AofConfig,
+    /// Shard this log belongs to (frames of the replication stream carry it).
+    shard: usize,
     /// This shard's file (`AofConfig::shard_path`).
     path: PathBuf,
-    file: Arc<File>,
+    /// `None`: appendonly is off and the log only feeds replication (stage 11C).
+    file: Option<Arc<File>>,
     buf: Vec<u8>,
     /// Database last selected in the file (`None`: the next command needs a `SELECT`).
     cur_db: Option<usize>,
@@ -199,20 +202,31 @@ fn fatal(what: &str, e: &io::Error) -> ! {
 }
 
 impl Aof {
-    pub fn open(cfg: AofConfig, path: PathBuf) -> io::Result<Aof> {
+    pub fn open(cfg: AofConfig, path: PathBuf, shard: usize) -> io::Result<Aof> {
         std::fs::create_dir_all(&cfg.dir)?;
         let file = open_append(&path)?;
-        Ok(Aof {
-            cfg,
-            path,
-            file: Arc::new(file),
+        let mut a = Aof::feed_only(shard);
+        a.cfg = cfg;
+        a.path = path;
+        a.file = Some(Arc::new(file));
+        Ok(a)
+    }
+
+    /// A log without a file: appendonly is off, but replicas need the same command stream
+    /// (stage 11C).
+    pub fn feed_only(shard: usize) -> Aof {
+        Aof {
+            cfg: AofConfig::default(),
+            shard,
+            path: PathBuf::new(),
+            file: None,
             buf: Vec::new(),
             cur_db: None,
             unsynced: false,
             last_sync: Instant::now(),
             feeds: 0,
             multi_mark: None,
-        })
+        }
     }
 
     /// Queue one command executed in database `db`.
@@ -277,7 +291,14 @@ impl Aof {
         }
         // Not expected inside a group; if it happens the group just loses its wrapping.
         self.multi_mark = None;
-        if let Err(e) = (&*self.file).write_all(&self.buf) {
+        if crate::repl::backlog::active() {
+            crate::repl::backlog::append(self.shard, &self.buf);
+        }
+        let Some(file) = &self.file else {
+            self.buf.clear();
+            return;
+        };
+        if let Err(e) = (&**file).write_all(&self.buf) {
             fatal("write", &e);
         }
         self.buf.clear();
@@ -286,7 +307,7 @@ impl Aof {
         }
         match self.cfg.fsync {
             FsyncPolicy::Always => {
-                if let Err(e) = self.file.sync_data() {
+                if let Err(e) = file.sync_data() {
                     fatal("fsync", &e);
                 }
             }
@@ -296,12 +317,25 @@ impl Aof {
         self.tick();
     }
 
+    /// The cut of a replication full sync (stage 11C, under the global barrier): everything
+    /// queued so far goes out before the cut, and the stream after it starts with a `SELECT`
+    /// (the replica's state for this stream starts afresh there). A group in progress keeps
+    /// its start, as in `switch`.
+    pub fn cut(&mut self) {
+        let mark = self.multi_mark.map(|(_, f)| f);
+        self.flush();
+        self.cur_db = None;
+        self.multi_mark = mark.map(|f| (0, f));
+    }
+
     /// Hand a pending fsync to the background thread, at most once per second.
     pub fn tick(&mut self) {
         if self.unsynced && self.last_sync.elapsed() >= FSYNC_PERIOD {
             self.unsynced = false;
             self.last_sync = Instant::now();
-            bg::submit_global(Task::Fsync(Arc::clone(&self.file)));
+            if let Some(f) = &self.file {
+                bg::submit_global(Task::Fsync(Arc::clone(f)));
+            }
         }
     }
 
@@ -309,15 +343,20 @@ impl Aof {
     /// to `path` from now on (an incr file the manifest already lists). The old file is fsynced
     /// in the background: it stays part of the state until the rewrite commits.
     pub fn switch(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.file.is_none() {
+            return Err(io::Error::other("appendonly is off"));
+        }
         let file = open_append(&path)?;
         // A group in progress keeps its start, now at the head of the empty buffer (the start
         // happens outside groups; see `Shard::start_snapshot`).
         let mark = self.multi_mark.map(|(_, f)| f);
         self.flush();
-        if self.cfg.fsync != FsyncPolicy::No {
-            bg::submit_global(Task::Fsync(Arc::clone(&self.file)));
+        if self.cfg.fsync != FsyncPolicy::No
+            && let Some(f) = &self.file
+        {
+            bg::submit_global(Task::Fsync(Arc::clone(f)));
         }
-        self.file = Arc::new(file);
+        self.file = Some(Arc::new(file));
         self.path = path;
         self.cur_db = None;
         self.unsynced = false;
@@ -330,8 +369,10 @@ impl Drop for Aof {
     /// Shutdown: write what is queued and fsync (the background worker is not joined).
     fn drop(&mut self) {
         self.flush();
-        if self.cfg.fsync != FsyncPolicy::No {
-            let _ = self.file.sync_data();
+        if self.cfg.fsync != FsyncPolicy::No
+            && let Some(f) = &self.file
+        {
+            let _ = f.sync_data();
         }
     }
 }

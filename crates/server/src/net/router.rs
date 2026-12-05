@@ -92,6 +92,8 @@ const GLOBAL: &[&str] = &[
     "bgrewriteaof",
     "publish",
     "pubsub",
+    // A master shard's FLUSHALL / FLUSHDB on a replica (stage 11C).
+    "replflush",
 ];
 
 /// Commands that need the pub/sub table of the connection's own thread.
@@ -167,6 +169,8 @@ impl Router {
         let spec = cmd::table().lookup(argv.first()?)?;
         if !arity_ok(spec, argv.len())
             || spec.flags.contains(CmdFlags::BLOCKING)
+            // A replica refuses client writes one by one (`repl::intercept`).
+            || (spec.flags.contains(CmdFlags::WRITE) && crate::repl::is_replica() && !client.master)
             || spec.flags.contains(CmdFlags::NO_QUEUE)
             || GLOBAL.contains(&spec.name)
             || THREAD_LOCAL.contains(&spec.name)
@@ -251,6 +255,9 @@ impl Router {
         argv: Vec<Bytes>,
         out: &mut BytesMut,
     ) -> Step {
+        if let Some(step) = crate::repl::intercept(self, client, &argv, out).await {
+            return step;
+        }
         if self.n == 1 {
             return self.exec_on(0, client, argv, out).await;
         }
@@ -684,7 +691,12 @@ impl Router {
         }
         let mut scratch: Vec<Db> = (0..NUM_DBS).map(|_| Db::new()).collect();
         let now = self.local.borrow().now_ms();
-        scratch.iter_mut().for_each(|d| d.set_now(now));
+        // A replica: expired keys are live for the master's writes, hidden from reads.
+        let replica = crate::repl::is_replica();
+        scratch.iter_mut().for_each(|d| {
+            d.set_now(now);
+            d.set_replica(replica);
+        });
         let mut before: Vec<(usize, KeyState)> = Vec::new();
         let reads: Vec<(usize, Pending<Vec<KeyState>>)> = groups
             .into_iter()
@@ -986,7 +998,7 @@ impl Router {
                 .all(move |s| s.dbs[db].len())
                 .await
                 .map(|v| out.int(v.iter().sum::<usize>() as i64)),
-            "flushdb" | "flushall" => {
+            "flushdb" | "flushall" | "replflush" => {
                 let id = client.id;
                 let f = move |s: &mut crate::shard::Shard| {
                     let mut c = ClientState {

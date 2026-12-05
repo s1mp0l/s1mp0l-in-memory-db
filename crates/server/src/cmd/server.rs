@@ -160,6 +160,7 @@ pub fn format_info(st: &InfoStats) -> String {
         bg::pending_frees(),
     ));
     s.push_str(&crate::persist::job::info());
+    s.push_str(&crate::repl::info());
     s.push_str(&format!(
         "# Clients\r\nblocked_clients:{}\r\n\r\n# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
         st.blocked_clients,

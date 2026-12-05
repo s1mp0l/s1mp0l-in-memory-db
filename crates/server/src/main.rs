@@ -7,6 +7,7 @@ mod glob;
 mod mem;
 mod net;
 mod persist;
+mod repl;
 mod shard;
 mod txn;
 
@@ -60,6 +61,26 @@ fn arg_value(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `--replicaof host port` (or `--replicaof "host port"` / `host:port`).
+fn replicaof_arg() -> Option<(String, u16)> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let i = args.iter().position(|a| a == "--replicaof")?;
+    let mut words: Vec<String> = Vec::new();
+    for a in args.iter().skip(i + 1).take(2) {
+        if a.starts_with("--") {
+            break;
+        }
+        words.extend(a.split([' ', ':']).filter(|w| !w.is_empty()).map(String::from));
+    }
+    match words.as_slice() {
+        [host, port, ..] => match port.parse::<u16>() {
+            Ok(p) if p > 0 => Some((host.clone(), p)),
+            _ => fatal(format!("--replicaof: invalid port '{port}'")),
+        },
+        _ => fatal("--replicaof requires a host and a port"),
+    }
 }
 
 fn fatal(msg: impl std::fmt::Display) -> ! {
@@ -225,12 +246,24 @@ fn main() -> std::io::Result<()> {
     let n = threads();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listeners = net::server::bind_all(addr, n)?;
+    repl::set_port(listeners[0].local_addr()?.port());
+    if let Some(v) = arg_value("repl-backlog-size") {
+        let size = config::parse_memory(&v)
+            .unwrap_or_else(|| fatal(format!("--repl-backlog-size: invalid size '{v}'")));
+        repl::backlog::set_size(size as usize);
+    }
+    let replicaof = replicaof_arg();
     config::from_args(arg_value).unwrap_or_else(|e| fatal(e));
     let snap = snapshot_config();
     std::fs::create_dir_all(&snap.dir)?;
     persist::snapshot::set_config(snap.clone());
     persist::job::init_lastsave();
     let mut shards: Vec<Shard> = (0..n).map(|i| Shard::new(i, n)).collect();
+    if let Some((host, port)) = replicaof {
+        // A replica from the start: the link task starts with the shard threads.
+        shards.iter_mut().for_each(|s| s.set_replica(true));
+        repl::init_replica(host, port);
+    }
     let aof_cfg = AofConfig::from_args(arg_value).unwrap_or_else(|e| fatal(e));
     if aof_cfg.enabled {
         std::fs::create_dir_all(&aof_cfg.dir)?;

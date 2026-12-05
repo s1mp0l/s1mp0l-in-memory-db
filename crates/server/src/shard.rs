@@ -223,7 +223,7 @@ impl Shard {
 
     /// Start appending to `path` (this shard's current incr file).
     pub fn enable_aof(&mut self, cfg: AofConfig, path: std::path::PathBuf) -> std::io::Result<()> {
-        self.aof = Some(Aof::open(cfg, path)?);
+        self.aof = Some(Aof::open(cfg, path, self.id)?);
         self.dbs.iter_mut().for_each(|d| d.log_deletes = true);
         Ok(())
     }
@@ -310,6 +310,26 @@ impl Shard {
                 })
                 .collect(),
         });
+    }
+
+    /// Stage 11C: the cut of a replication full sync (under the global barrier). The shard gets
+    /// a log if it has none (appendonly off: the log then only feeds the backlog), writes out
+    /// what it logged before the cut, and starts streaming its records to `tx`.
+    pub fn start_sync(&mut self, tx: std::sync::mpsc::SyncSender<Chunk>) {
+        if self.aof.is_none() {
+            self.aof = Some(Aof::feed_only(self.id));
+            self.dbs.iter_mut().for_each(|d| d.log_deletes = true);
+        }
+        self.log_deletes();
+        if let Some(aof) = &mut self.aof {
+            aof.cut();
+        }
+        self.begin_snapshot(tx);
+    }
+
+    /// Stage 11C: this shard belongs to a replica (or a master again): see `Db::set_replica`.
+    pub fn set_replica(&mut self, on: bool) {
+        self.dbs.iter_mut().for_each(|d| d.set_replica(on));
     }
 
     /// Start a snapshot at the next `flush`, after the running transaction.
@@ -469,7 +489,9 @@ impl Shard {
     /// steady state each shard ends up holding about `maxmemory / N`.
     pub fn evict_to_limit(&mut self) -> bool {
         let limit = config::maxmemory();
-        limit == 0
+        // A replica does not evict (Redis `replica-ignore-maxmemory`): its master does, and
+        // the deletions arrive as `DEL`.
+        limit == 0 || self.dbs[0].is_replica()
             || self.evictor.perform(
                 &mut self.dbs,
                 limit,
@@ -803,12 +825,18 @@ impl Shard {
     /// Copies of the live values (with expiry) of `keys` (pairs of database and key).
     pub fn read_keys(&mut self, keys: Vec<(usize, Bytes)>) -> Vec<KeyState> {
         self.refresh_time();
-        keys.into_iter()
+        // On a replica the command is either the master's write (expired keys are live) or a
+        // read whose scratch keyspace hides them again.
+        self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(true));
+        let states = keys
+            .into_iter()
             .map(|(db, k)| {
                 let v = self.dbs[db].lookup_with_ttl(&k);
                 (db, k, v)
             })
-            .collect()
+            .collect();
+        self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(false));
+        states
     }
 
     /// Write back keys changed by a command run elsewhere (`None` deletes). Logged to the AOF

@@ -67,7 +67,9 @@ fn expire_generic(ctx: &mut Ctx, argv: &[Bytes], unit_ms: i64, relative: bool) {
     if !ok {
         return ctx.out.int(0);
     }
-    if when <= now as i64 {
+    // A replica applying its master's stream never expires a key by itself (Redis
+    // `checkAlreadyExpired`).
+    if when <= now as i64 && !ctx.db.expiry_ignored() {
         ctx.db.remove(key);
         ctx.propagate(argv_of(&[b"DEL", key]));
     } else {

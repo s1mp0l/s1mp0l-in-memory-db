@@ -159,6 +159,30 @@ fn busy(job: &Job, wanted: Kind) -> String {
     }
 }
 
+/// The snapshot of a replication full sync is running (stage 11C). It uses the same per-shard
+/// snapshot walk as the jobs, so it excludes them and they exclude it; set and checked under
+/// the `JOB` lock.
+static SYNC: AtomicBool = AtomicBool::new(false);
+
+const ERR_SYNC_BUSY: &str =
+    "ERR Replication full sync in progress (it takes a snapshot), try again later";
+
+/// Reserve the shards' snapshot walk for a replication full sync. False: a BGSAVE /
+/// BGREWRITEAOF or another sync holds it.
+pub fn try_begin_sync() -> bool {
+    let job = lock(&JOB);
+    if job.is_some() || SYNC.load(Ordering::Relaxed) {
+        return false;
+    }
+    SYNC.store(true, Ordering::Relaxed);
+    true
+}
+
+pub fn end_sync() {
+    let _job = lock(&JOB);
+    SYNC.store(false, Ordering::Relaxed);
+}
+
 /// SAVE must not run concurrently with a BGSAVE (both write `dbfilename`).
 pub fn check_idle_for_save() -> Result<(), String> {
     match &*lock(&JOB) {
@@ -188,6 +212,9 @@ pub fn prepare_save(n: usize) -> Result<Vec<Target>, String> {
     let mut job = lock(&JOB);
     if let Some(j) = &*job {
         return Err(busy(j, Kind::Save));
+    }
+    if SYNC.load(Ordering::Relaxed) {
+        return Err(ERR_SYNC_BUSY.into());
     }
     let cfg = snapshot::config();
     let g = next_gen();
@@ -226,6 +253,9 @@ pub fn prepare_rewrite(n: usize) -> Result<Option<Vec<Target>>, String> {
     let mut job = lock(&JOB);
     if let Some(j) = &*job {
         return Err(busy(j, Kind::Rewrite));
+    }
+    if SYNC.load(Ordering::Relaxed) {
+        return Err(ERR_SYNC_BUSY.into());
     }
     let mut aof = lock(&AOF);
     let Some(st) = aof.as_mut() else {

@@ -36,6 +36,8 @@ struct Applier {
     offset: u64,
     /// A full sync completed: a reconnect may continue from `offset`.
     synced: bool,
+    /// Times the link came up.
+    ups: u64,
 }
 
 fn master_client() -> ClientState {
@@ -56,8 +58,12 @@ pub async fn run(r: Rc<Router>, epoch: u64, host: String, port: u16) {
         replid: String::new(),
         offset: 0,
         synced: false,
+        ups: 0,
     };
+    // Failed attempts in a row (no link reached `Up`): the retry delay doubles up to 1.6 s.
+    let mut fails: u32 = 0;
     loop {
+        let ups = ap.ups;
         let reset = LINK_RESET.notified();
         tokio::pin!(reset);
         reset.as_mut().enable();
@@ -77,7 +83,8 @@ pub async fn run(r: Rc<Router>, epoch: u64, host: String, port: u16) {
         if super::link_epoch() != epoch {
             return;
         }
-        tokio::time::sleep(RETRY).await;
+        fails = if ap.ups > ups { 0 } else { fails + 1 };
+        tokio::time::sleep(RETRY * (1 << fails.saturating_sub(1).min(4))).await;
     }
 }
 
@@ -171,6 +178,7 @@ async fn session(
         }
         ["+CONTINUE", ..] if ap.synced => {
             super::set_link(epoch, Link::Up);
+            ap.ups += 1;
             eprintln!(
                 "rudis: replication: partial resync from {host}:{port} at offset {}",
                 ap.offset
@@ -199,6 +207,7 @@ async fn session(
                     loading = false;
                     ap.synced = true;
                     super::set_link(epoch, Link::Up);
+                    ap.ups += 1;
                     eprintln!(
                         "rudis: replication: snapshot loaded: {loaded} keys in {:.1} ms",
                         started.elapsed().as_secs_f64() * 1000.0

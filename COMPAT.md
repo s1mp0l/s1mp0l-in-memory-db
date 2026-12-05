@@ -306,3 +306,63 @@ A simplified version of Dragonfly's transactions (`crates/server/src/txn.rs`, `R
   expire or be evicted between two of its hops (and that `DEL` is logged before the transaction's group).
   Pipelines still group commands per shard without a transaction (see stage 9). `INFO` has
   `tx_queue_lengths:` (transactions scheduled on each shard).
+
+## Stage 11C: replication
+
+Own protocol (`crates/server/src/repl/`), not compatible with Redis `PSYNC`/RDB: a rudis replica cannot follow a
+Redis master and vice versa. The command names are the familiar ones.
+
+- **Commands.** `REPLICAOF host port` / `REPLICAOF NO ONE` (and `SLAVEOF`), `--replicaof host port` at startup
+  (also `"host port"` or `host:port`), `--repl-backlog-size` (default 16 MB, Redis: 1 MB; minimum 16 KB; not
+  changeable with `CONFIG SET`). `ROLE` (master: offset and `[ip, port, acked offset]` per replica; replica:
+  `connect`/`connecting`/`sync`/`connected` and the applied offset). `WAIT numreplicas timeout` counts replicas
+  that acknowledged everything written before the call (replicas acknowledge every 10–50 ms, there is no
+  `REPLCONF GETACK`); `WAIT` on a replica is an error. `CLIENT KILL TYPE master|replica|slave` drops the
+  replication links (returns 1; other `CLIENT KILL` forms are not implemented). `REPLICAOF`, `ROLE`, `WAIT` are
+  not queued by `MULTI` (they reply with an error inside a transaction).
+- **Protocol.** The replica sends `PSYNC <replid> <offset> <its port>` as the first command of a connection
+  (`? -1` without data). Full sync: `+FULLRESYNC <replid> <offset> <master shards>`, then binary frames
+  `tag, shard u16, len u32, payload`: `S` (snapshot records of one master shard, the snapshot file format),
+  `E` (end of snapshot), then `F` (a chunk of one master shard's command stream, RESP). Partial resync:
+  `+CONTINUE <replid>` and `F` frames from the requested offset. The replica sends `REPLCONF ACK <offset>`.
+- **Snapshot.** The stage 10 fork-less snapshot of every shard, cut under the global barrier (one point in
+  time), streamed straight to the socket (no temp file): each shard's writer channel feeds a forwarder thread
+  that tags blocks with the shard. The command stream written after the cut is held by the master in memory
+  until the snapshot is sent (up to 512 MB, then the replica is dropped and starts over, like Redis's
+  `client-output-buffer-limit replica`). One full sync at a time, and not together with `BGSAVE` /
+  `BGREWRITEAOF` (a shard walks one snapshot at a time): a sync waits for a running job; `BGSAVE` /
+  `BGREWRITEAOF` during a sync fail with `ERR Replication full sync in progress ...` (Redis would share or
+  queue). Redis's diskless sync options do not exist (it is always diskless).
+- **Command stream = the AOF stream.** Each shard's log buffer (the one written to the AOF file) is appended, as
+  one frame per flush, to a process-wide ring (the backlog) with one global offset (`master_repl_offset`).
+  With `appendonly no` the shards get a log without a file at the first full sync, so the stream exists
+  anyway; expiry and eviction deletions are logged as `DEL` from then on. The backlog is created by the first
+  `PSYNC` and kept (as in Redis). Partial resync works when the replication id matches and the offset is still
+  in the ring; otherwise full resync (`sync_full`, `sync_partial_ok`, `sync_partial_err` are in the
+  `# Replication` section of `INFO`, not in `# Stats`). Restarting either side means a full sync (the replica
+  does not persist its replication id/offset). `REPLICAOF NO ONE` takes a new replication id, so replicas of
+  the old master cannot continue from it (no `replid2`). Chained replication is refused: a replica answers
+  `PSYNC` with an error.
+- **Replica with a different `--threads`.** Snapshot records and commands are routed by key to the replica's
+  own shards. Each master shard's stream is applied by its own pseudo-client through the normal router (own
+  `SELECT` state; pipeline grouping per shard), so a `MULTI` … `EXEC` group of one master shard is atomic on
+  the replica (a stage 11A transaction there if its keys spread over replica shards): with a one-shard master
+  every transaction and `MSET` is atomic on the replica. A cross-shard transaction / `MSET` / `RENAME` of a
+  multi-shard master arrives as one group per master shard: each group atomic, the groups not atomic
+  together (a reader on the replica can briefly see some shards' part only; the end state is complete).
+  `FLUSHALL` / `FLUSHDB` are logged by every master shard; on the replica each copy deletes only the keys of
+  its master shard (`REPLFLUSH n s ALL|DB`, an internal command clients cannot call), because the copies
+  reach the replica at different points of the interleaved streams. With a multi-shard master that scans the
+  whole keyspace per copy.
+- **Replica behaviour.** Client writes get `-READONLY You can't write against a read only replica.` (also when
+  queued in `MULTI`, which then aborts with `EXECABORT`; blocking list/zset commands are writes, as in Redis).
+  Reads work, also during the full sync (they see the partly loaded data set; Redis keeps serving the old one
+  until the RDB is loaded). The replica never expires keys: reads of a logically expired key return nil /
+  `-2` without deleting it (`DBSIZE` still counts it), commands from the master see it as live, and the
+  master's `DEL` removes it (master lazy expiry, active expiry and eviction are all logged as `DEL`). The
+  replica does not evict (`replica-ignore-maxmemory yes`). `PUBLISH` is not replicated.
+- **`INFO replication`**: `role`, `connected_slaves`, `slaveN:ip=,port=,state=online|wait_bgsave,offset=,lag=`,
+  `master_replid`, `master_repl_offset`, `repl_backlog_*`; on a replica also `master_host`, `master_port`,
+  `master_link_status`, `master_last_io_seconds_ago`, `master_sync_in_progress`, `slave_repl_offset`,
+  `master_link_down_since_seconds`. No heartbeat from the master: a silent master is only noticed when the TCP
+  connection breaks.

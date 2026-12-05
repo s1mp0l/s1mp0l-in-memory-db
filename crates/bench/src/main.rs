@@ -4,7 +4,7 @@
 //! ```text
 //! loadgen [--port 6379] [--clients 200] [--threads 2] [--pipeline 1] [--seconds 5]
 //!         [--keys 100000] [--value 16] [--mode setget|mset|mget|multi|hop|fill|probe] [--shards N] [--width 4]
-//!         [--job BGSAVE] [--job-at 2]
+//!         [--job BGSAVE] [--job-at 2] [--replica PORT]
 //! ```
 //!
 //! - `setget` (default): `--clients` connections spread over `--threads` client threads. Each
@@ -18,6 +18,10 @@
 //! - `hop`: one connection; for each shard `s` of `--shards`, `GET` keys owned by `s` (same hash
 //!   as the server), non-pipelined and with `--pipeline`. The connection's own shard answers
 //!   without a channel hop (fast path); the others go through a channel to another thread.
+//! - `sync` (stage 11C): `REPLICAOF` on the server at `--replica` towards `--port`; reports the time
+//!   until the replica's link is up (full sync done) and the master's memory peak meanwhile.
+//! - `lag`: every 10 ms `SET` a counter on the master (`--port`) and time until the replica
+//!   (`--replica`) returns it; run next to a write load to see the replication lag.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -44,6 +48,8 @@ struct Args {
     bigset: u64,
     /// `mset` / `mget` / `multi`: keys per command (per transaction for `multi`).
     width: usize,
+    /// `sync` / `lag`: the replica's port.
+    replica: u16,
 }
 
 fn parse_args() -> Args {
@@ -62,6 +68,7 @@ fn parse_args() -> Args {
         touch: None,
         bigset: 0,
         width: 4,
+        replica: 0,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut it = argv.iter();
@@ -82,6 +89,7 @@ fn parse_args() -> Args {
             "--touch" => a.touch = Some(v.clone()),
             "--bigset" => a.bigset = v.parse().expect("bigset"),
             "--width" => a.width = v.parse().expect("width"),
+            "--replica" => a.replica = v.parse().expect("replica"),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -327,6 +335,8 @@ fn main() {
         "hop" => hop(&a),
         "fill" => fill(&a),
         "probe" => probe(&a),
+        "sync" => sync(&a),
+        "lag" => lag(&a),
         m => panic!("unknown mode {m}"),
     }
 }
@@ -491,4 +501,78 @@ fn probe(a: &Args) {
     report("before", Duration::ZERO, job_start);
     report("during", job_start, job_end);
     report("after", job_end, Duration::from_secs_f64(seconds));
+}
+
+/// `sync`: start a full sync and time it.
+fn sync(a: &Args) {
+    let (mut mw, mut mr) = connect(a.port);
+    let (mut w, mut r) = connect(a.replica);
+    let base = info_field(&call(&mut mw, &mut mr, &[b"INFO"]), "used_memory").unwrap_or(0);
+    let port = a.port.to_string();
+    let start = Instant::now();
+    let reply = call(&mut w, &mut r, &[b"REPLICAOF", b"127.0.0.1", port.as_bytes()]);
+    println!("REPLICAOF -> {reply}");
+    let mut peak = base;
+    loop {
+        let info = call(&mut w, &mut r, &[b"INFO"]);
+        if info.contains("master_link_status:up") {
+            break;
+        }
+        peak = peak.max(
+            info_field(&call(&mut mw, &mut mr, &[b"INFO"]), "used_memory").unwrap_or(0),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let keys = call(&mut w, &mut r, &[b"DBSIZE"]);
+    println!(
+        "full sync done in {:.2} s (replica DBSIZE {keys}); master used_memory {:.1} MB, peak during the sync {:.1} MB",
+        start.elapsed().as_secs_f64(),
+        base as f64 / 1e6,
+        peak as f64 / 1e6
+    );
+}
+
+/// `lag`: replication lag of a marker key, sampled every 10 ms for `--seconds`.
+fn lag(a: &Args) {
+    let (mut mw, mut mr) = connect(a.port);
+    let (mut w, mut r) = connect(a.replica);
+    let t0 = Instant::now();
+    let mut lat = Vec::new();
+    let mut i = 0u64;
+    while t0.elapsed().as_secs_f64() < a.seconds {
+        i += 1;
+        let v = i.to_string();
+        call(&mut mw, &mut mr, &[b"SET", b"lag:probe", v.as_bytes()]);
+        let s = Instant::now();
+        let mut line = Vec::new();
+        loop {
+            let mut req = Vec::new();
+            encode(&mut req, &[b"GET", b"lag:probe"]);
+            w.write_all(&req).unwrap();
+            line.clear();
+            r.read_until(b'\n', &mut line).unwrap();
+            let mut got = Vec::new();
+            if line.starts_with(b"$") && !line.starts_with(b"$-1") {
+                r.read_until(b'\n', &mut got).unwrap();
+            }
+            if got.strip_suffix(b"\r\n") == Some(v.as_bytes()) {
+                break;
+            }
+            if s.elapsed() > Duration::from_secs(30) {
+                panic!("the replica never got {v}");
+            }
+        }
+        lat.push(s.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let n = lat.len();
+    let p50 = percentile(&mut lat, 0.5);
+    let p99 = percentile(&mut lat, 0.99);
+    let max = *lat.last().unwrap();
+    println!(
+        "{n} probes: lag p50 {:.3} ms, p99 {:.3} ms, max {:.2} ms",
+        p50.as_secs_f64() * 1e3,
+        p99.as_secs_f64() * 1e3,
+        max.as_secs_f64() * 1e3
+    );
 }

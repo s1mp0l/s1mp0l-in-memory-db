@@ -94,7 +94,18 @@ impl Dir {
     fn aofs(&self) -> Vec<PathBuf> {
         common::aof_paths(&self.0)
     }
-    /// All AOF files concatenated.
+    /// Where a stage 6 server kept shard 0's AOF (adopted into a manifest at startup).
+    fn legacy_aof(&self) -> PathBuf {
+        match common::threads() {
+            1 => self.0.join("appendonly.aof"),
+            n => self.0.join(format!("appendonly.aof.0-of-{n}")),
+        }
+    }
+    /// Every file of the AOF, bases included.
+    fn files(&self) -> Vec<PathBuf> {
+        common::aof_files(&self.0)
+    }
+    /// The current incr files concatenated.
     fn read_all(&self) -> Vec<u8> {
         self.aofs()
             .iter()
@@ -266,7 +277,7 @@ fn torn_tail_is_truncated() {
 fn corruption_in_the_middle_stops_startup() {
     let dir = Dir::new("corrupt");
     std::fs::write(
-        dir.aof(),
+        dir.legacy_aof(),
         b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$3\r\nBAD\r\n$1\r\nx\r\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n",
     )
     .unwrap();
@@ -282,7 +293,31 @@ fn corruption_in_the_middle_stops_startup() {
     assert!(err.contains("corrupted append-only file"), "{err}");
     assert!(err.contains("BAD"), "{err}");
     // The file is left untouched for inspection.
-    assert!(std::fs::metadata(dir.aof()).unwrap().len() > 50);
+    assert!(std::fs::metadata(dir.legacy_aof()).unwrap().len() > 50);
+}
+
+/// Value of an INFO field.
+fn info_field(c: &mut Client, name: &str) -> String {
+    let R::Bulk(Some(b)) = c.cmd(&["info"]) else {
+        panic!("info")
+    };
+    let text = String::from_utf8(b).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}:")))
+        .unwrap_or_else(|| panic!("no {name} in INFO"))
+        .to_string()
+}
+
+/// Wait until no AOF rewrite runs (BGREWRITEAOF is asynchronous since stage 10).
+fn wait_rewrite(c: &mut Client) {
+    for _ in 0..1000 {
+        if info_field(c, "aof_rewrite_in_progress") == "0" {
+            assert_eq!(info_field(c, "aof_last_bgrewrite_status"), "ok");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the AOF rewrite did not finish");
 }
 
 fn size(p: &Path) -> u64 {
@@ -303,11 +338,23 @@ fn bgrewriteaof_shrinks_and_preserves_state() {
         c.ok(&["incr", "counter"]);
     }
     let before = dump(&mut c);
-    let total = |d: &Dir| -> u64 { d.aofs().iter().map(|p| size(p)).sum() };
+    let total = |d: &Dir| -> u64 { d.files().iter().map(|p| size(p)).sum() };
     let big = total(&dir);
     assert!(matches!(c.cmd(&["bgrewriteaof"]), R::Simple(_)));
     assert_eq!(c.cmd(&["ping"]), R::Simple("PONG".into()));
+    wait_rewrite(&mut c);
     let small = total(&dir);
+    // Only the files of the manifest are left.
+    let on_disk = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("appendonly.aof") && !n.ends_with(".manifest")
+        })
+        .count();
+    assert_eq!(on_disk, dir.files().len());
+    assert!(dir.files().iter().all(|p| p.exists()));
     assert!(small < big / 2, "{small} !< {big}/2");
     assert_eq!(dump(&mut c), before);
     // Writes after the rewrite go to the new file.
@@ -390,7 +437,14 @@ fn appendonly_off_writes_nothing() {
     let srv = common::TestServer::start_with(&["--dir".into(), dir.0.to_str().unwrap().into()]);
     let mut c = Client::connect(&srv);
     c.ok(&["set", "a", "1"]);
-    assert!(dir.aofs().iter().all(|p| !p.exists()));
+    let names: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with("appendonly")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -434,6 +488,17 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
                 R::Arr(None),
             ]))
         );
+        // Stage 11A: with several shards this one may span shards (a transaction with intents):
+        // each shard's part with more than one command is still one MULTI / EXEC group.
+        c.ok(&["multi"]);
+        c.ok(&["incr", "txa"]);
+        c.ok(&["incr", "txa"]);
+        c.ok(&["set", "txb", "1"]);
+        c.ok(&["set", "txc", "1"]);
+        assert_eq!(c.cmd(&["exec"]), {
+            let ok = R::Simple("OK".into());
+            R::Arr(Some(vec![R::Int(1), R::Int(2), ok.clone(), ok]))
+        });
     }
     let text = String::from_utf8_lossy(&dir.read_all()).into_owned();
     let cmds: Vec<&str> = text
@@ -441,12 +506,20 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
         .filter(|l| !l.starts_with('*') && !l.starts_with('$') && !l.is_empty())
         .collect();
     let joined = cmds.join(" ");
+    let at = joined
+        .find("incr txa incr txa")
+        .expect("transaction logged");
+    let before = joined[..at].trim_end();
+    assert!(
+        before.ends_with("MULTI") || before.ends_with("MULTI SELECT 2"),
+        "{joined}"
+    );
     if common::threads() == 1 {
         assert!(
             joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),
             "{joined}"
         );
-        assert_eq!(joined.matches("MULTI").count(), 1, "{joined}");
+        assert_eq!(joined.matches("MULTI").count(), 2, "{joined}");
     } else {
         // Each shard logs its part of the cross-shard transaction (wrapped in MULTI / EXEC
         // where that part has more than one command).

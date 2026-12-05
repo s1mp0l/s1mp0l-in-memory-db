@@ -2,7 +2,6 @@
 //! file is replayed through the normal command dispatch; BGREWRITEAOF compacts it.
 
 use super::bg::{self, Task};
-use super::snapshot::atomic_write;
 use crate::clock::Clock;
 use crate::cmd::{ClientState, PubSub, format_score, run_command};
 use crate::db::{Db, SetRepr, Value};
@@ -139,11 +138,48 @@ pub fn encode_command<A: AsRef<[u8]>>(buf: &mut Vec<u8>, argv: &[A]) {
     }
 }
 
+/// Append `argv` to `buf`, preceded by `SELECT` when the database changes.
+fn feed_into<A: AsRef<[u8]>>(buf: &mut Vec<u8>, cur_db: &mut Option<usize>, db: usize, argv: &[A]) {
+    if *cur_db != Some(db) {
+        encode_command(buf, &[&b"SELECT"[..], db.to_string().as_bytes()]);
+        *cur_db = Some(db);
+    }
+    encode_command(buf, argv);
+}
+
+/// Commands logged by a transaction on one shard while it runs (stage 11A), appended to the
+/// AOF as one group when it ends (`Aof::append_group`).
+#[derive(Default)]
+pub struct LogBuf {
+    buf: Vec<u8>,
+    cur_db: Option<usize>,
+    feeds: usize,
+}
+
+impl LogBuf {
+    pub fn feed<A: AsRef<[u8]>>(&mut self, db: usize, argv: &[A]) {
+        feed_into(&mut self.buf, &mut self.cur_db, db, argv);
+        self.feeds += 1;
+    }
+
+    /// See `Aof::feed_key`.
+    pub fn feed_key(&mut self, db: usize, key: &Bytes, value: Option<(&Value, Option<u64>)>) {
+        self.feed(db, &[&b"DEL"[..], key]);
+        if let Some((v, t)) = value {
+            rewrite_entry(&mut self.buf, key, v, t);
+            self.feeds += 1;
+        }
+    }
+}
+
 pub struct Aof {
     cfg: AofConfig,
+    /// Shard this log belongs to (frames of the replication stream carry it).
+    shard: usize,
     /// This shard's file (`AofConfig::shard_path`).
     path: PathBuf,
-    file: Arc<File>,
+    /// `None`: appendonly is off and the log only feeds replication (stage 11C).
+    file: Option<Arc<File>>,
     buf: Vec<u8>,
     /// Database last selected in the file (`None`: the next command needs a `SELECT`).
     cur_db: Option<usize>,
@@ -153,12 +189,6 @@ pub struct Aof {
     feeds: usize,
     /// Start of a group of commands to wrap in `MULTI` / `EXEC`: buffer offset and `feeds`.
     multi_mark: Option<(usize, usize)>,
-}
-
-pub struct RewriteStats {
-    pub keys: u64,
-    pub bytes: u64,
-    pub elapsed: Duration,
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
@@ -172,30 +202,56 @@ fn fatal(what: &str, e: &io::Error) -> ! {
 }
 
 impl Aof {
-    pub fn open(cfg: AofConfig, path: PathBuf) -> io::Result<Aof> {
+    pub fn open(cfg: AofConfig, path: PathBuf, shard: usize) -> io::Result<Aof> {
         std::fs::create_dir_all(&cfg.dir)?;
         let file = open_append(&path)?;
-        Ok(Aof {
-            cfg,
-            path,
-            file: Arc::new(file),
+        let mut a = Aof::feed_only(shard);
+        a.cfg = cfg;
+        a.path = path;
+        a.file = Some(Arc::new(file));
+        Ok(a)
+    }
+
+    /// A log without a file: appendonly is off, but replicas need the same command stream
+    /// (stage 11C).
+    pub fn feed_only(shard: usize) -> Aof {
+        Aof {
+            cfg: AofConfig::default(),
+            shard,
+            path: PathBuf::new(),
+            file: None,
             buf: Vec::new(),
             cur_db: None,
             unsynced: false,
             last_sync: Instant::now(),
             feeds: 0,
             multi_mark: None,
-        })
+        }
     }
 
     /// Queue one command executed in database `db`.
     pub fn feed<A: AsRef<[u8]>>(&mut self, db: usize, argv: &[A]) {
-        if self.cur_db != Some(db) {
-            encode_command(&mut self.buf, &[&b"SELECT"[..], db.to_string().as_bytes()]);
-            self.cur_db = Some(db);
-        }
-        encode_command(&mut self.buf, argv);
+        feed_into(&mut self.buf, &mut self.cur_db, db, argv);
         self.feeds += 1;
+    }
+
+    /// Append the commands a transaction logged on this shard (stage 11A: they are buffered
+    /// apart while it runs, since other commands of the shard may run between its hops), as one
+    /// group: wrapped in `MULTI` / `EXEC` if there is more than one.
+    pub fn append_group(&mut self, g: LogBuf) {
+        if g.feeds == 0 {
+            return;
+        }
+        let wrap = g.feeds > 1 && self.multi_mark.is_none();
+        if wrap {
+            encode_command(&mut self.buf, &[&b"MULTI"[..]]);
+        }
+        self.buf.extend_from_slice(&g.buf);
+        if wrap {
+            encode_command(&mut self.buf, &[&b"EXEC"[..]]);
+        }
+        self.cur_db = g.cur_db;
+        self.feeds += g.feeds;
     }
 
     /// Start a group of commands that loading must apply all or nothing (this shard's part of a
@@ -235,7 +291,14 @@ impl Aof {
         }
         // Not expected inside a group; if it happens the group just loses its wrapping.
         self.multi_mark = None;
-        if let Err(e) = (&*self.file).write_all(&self.buf) {
+        if crate::repl::backlog::active() {
+            crate::repl::backlog::append(self.shard, &self.buf);
+        }
+        let Some(file) = &self.file else {
+            self.buf.clear();
+            return;
+        };
+        if let Err(e) = (&**file).write_all(&self.buf) {
             fatal("write", &e);
         }
         self.buf.clear();
@@ -244,7 +307,7 @@ impl Aof {
         }
         match self.cfg.fsync {
             FsyncPolicy::Always => {
-                if let Err(e) = self.file.sync_data() {
+                if let Err(e) = file.sync_data() {
                     fatal("fsync", &e);
                 }
             }
@@ -254,56 +317,51 @@ impl Aof {
         self.tick();
     }
 
+    /// The cut of a replication full sync (stage 11C, under the global barrier): everything
+    /// queued so far goes out before the cut, and the stream after it starts with a `SELECT`
+    /// (the replica's state for this stream starts afresh there). A group in progress keeps
+    /// its start, as in `switch`.
+    pub fn cut(&mut self) {
+        let mark = self.multi_mark.map(|(_, f)| f);
+        self.flush();
+        self.cur_db = None;
+        self.multi_mark = mark.map(|f| (0, f));
+    }
+
     /// Hand a pending fsync to the background thread, at most once per second.
     pub fn tick(&mut self) {
         if self.unsynced && self.last_sync.elapsed() >= FSYNC_PERIOD {
             self.unsynced = false;
             self.last_sync = Instant::now();
-            bg::submit_global(Task::Fsync(Arc::clone(&self.file)));
+            if let Some(f) = &self.file {
+                bg::submit_global(Task::Fsync(Arc::clone(f)));
+            }
         }
     }
 
-    /// BGREWRITEAOF, simple version: the caller (the event loop) is paused while this runs.
-    /// Writes the minimal command set that rebuilds `dbs` to a temp file, then atomically
-    /// replaces the AOF and switches the live handle to it.
-    pub fn rewrite(&mut self, dbs: &[Db]) -> io::Result<RewriteStats> {
-        let start = Instant::now();
-        let path = self.path.clone();
-        let mut keys = 0;
-        let mut bytes = 0;
-        atomic_write(&path, |w| {
-            let mut scratch = Vec::new();
-            for (i, db) in dbs.iter().enumerate() {
-                let mut selected = false;
-                for (k, e) in db.live_entries() {
-                    if !selected {
-                        encode_command(&mut scratch, &[&b"SELECT"[..], i.to_string().as_bytes()]);
-                        selected = true;
-                    }
-                    keys += 1;
-                    rewrite_entry(&mut scratch, k, &e.value, e.expire_at);
-                    if scratch.len() >= 64 * 1024 {
-                        bytes += scratch.len() as u64;
-                        w.write_all(&scratch)?;
-                        scratch.clear();
-                    }
-                }
-            }
-            bytes += scratch.len() as u64;
-            w.write_all(&scratch)
-        })?;
-        // Everything queued so far is already part of the rewritten file.
-        self.buf.clear();
+    /// BGREWRITEAOF started (stage 10): write what is queued to the current file, then append
+    /// to `path` from now on (an incr file the manifest already lists). The old file is fsynced
+    /// in the background: it stays part of the state until the rewrite commits.
+    pub fn switch(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.file.is_none() {
+            return Err(io::Error::other("appendonly is off"));
+        }
+        let file = open_append(&path)?;
+        // A group in progress keeps its start, now at the head of the empty buffer (the start
+        // happens outside groups; see `Shard::start_snapshot`).
+        let mark = self.multi_mark.map(|(_, f)| f);
+        self.flush();
+        if self.cfg.fsync != FsyncPolicy::No
+            && let Some(f) = &self.file
+        {
+            bg::submit_global(Task::Fsync(Arc::clone(f)));
+        }
+        self.file = Some(Arc::new(file));
+        self.path = path;
         self.cur_db = None;
-        // A group in progress is now part of the rewritten file.
-        self.multi_mark = None;
-        self.file = Arc::new(open_append(&path)?);
         self.unsynced = false;
-        Ok(RewriteStats {
-            keys,
-            bytes,
-            elapsed: start.elapsed(),
-        })
+        self.multi_mark = mark.map(|f| (0, f));
+        Ok(())
     }
 }
 
@@ -311,8 +369,10 @@ impl Drop for Aof {
     /// Shutdown: write what is queued and fsync (the background worker is not joined).
     fn drop(&mut self) {
         self.flush();
-        if self.cfg.fsync != FsyncPolicy::No {
-            let _ = self.file.sync_data();
+        if self.cfg.fsync != FsyncPolicy::No
+            && let Some(f) = &self.file
+        {
+            let _ = f.sync_data();
         }
     }
 }
@@ -473,6 +533,31 @@ pub fn load(path: &Path, dbs: &mut [Db], clock: &dyn Clock) -> Result<LoadStats,
         file.sync_all().map_err(io_err)?;
     }
     Ok(stats)
+}
+
+/// Load one shard of a multi-part AOF (`persist::manifest`): the base snapshot, then every incr
+/// file in order. Returns the keys of the base and the stats of the incr files.
+pub fn load_shard(
+    dir: &Path,
+    files: &super::manifest::ShardFiles,
+    dbs: &mut [Db],
+    clock: &dyn Clock,
+) -> Result<(usize, LoadStats), String> {
+    let mut keys = 0;
+    if let Some(b) = &files.base {
+        let recs = super::snapshot::read_file(&dir.join(b))?;
+        keys = recs.len();
+        for (i, k, e) in recs {
+            dbs[i].insert(&k, e.value, e.expire_at);
+        }
+    }
+    let mut total = LoadStats::default();
+    for f in &files.incrs {
+        let st = load(&dir.join(f), dbs, clock)?;
+        total.commands += st.commands;
+        total.truncated += st.truncated;
+    }
+    Ok((keys, total))
 }
 
 fn set_now(dbs: &mut [Db], clock: &dyn Clock) {

@@ -63,5 +63,6 @@ pub fn reset(ctx: &mut Ctx, _argv: &[Bytes]) {
     ctx.pubsub.remove_client(ctx.client);
     ctx.client.db = 0;
     ctx.client.name = None;
+    ctx.client.resp3 = false;
     ctx.out.simple("RESET");
 }

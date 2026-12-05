@@ -3,12 +3,14 @@
 //! through `ShardHandle` messages: a closure to run on the target shard and a oneshot reply.
 
 use super::conn;
-use crate::shard::Shard;
+use crate::shard::{Shard, SnapState};
+use crate::txn::{self, TxId, TxKeys};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -19,6 +21,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const CRON_INTERVAL: Duration = Duration::from_millis(100);
 /// Jobs run back to back before the shard loop flushes the AOF and releases their replies.
 const MAX_BATCH: usize = 256;
+/// Time given to one portion of a running snapshot walk between batches of client commands.
+const SNAPSHOT_SLICE: Duration = Duration::from_micros(500);
+/// Pause of the walk while the snapshot writer's queue is full.
+const SNAPSHOT_BACKOFF: Duration = Duration::from_millis(1);
 
 /// Work for a shard, run on its thread. The closure sends its own reply (see `submit`).
 pub type ShardFn = Box<dyn FnOnce(&mut Shard) + Send>;
@@ -88,6 +94,8 @@ pub struct Router {
     parked: Parked,
     /// Running the queued commands of a cross-shard transaction (under the barrier).
     pub in_tx: Cell<bool>,
+    /// This router itself (tasks started by a command, such as the replication link, hold it).
+    pub me: Weak<Router>,
 }
 
 /// The result of a hop: computed in place (local shard) or on its way from another thread.
@@ -175,13 +183,22 @@ impl Router {
     /// Take the global barrier: pause every other shard (each one's thread runs only the jobs
     /// this thread sends on its park channel) and keep this thread's shard to ourselves by
     /// not yielding until `release`. Only one thread holds the barrier at a time (a global
-    /// lock taken first), so two barriers never wait for each other. `None`: shutting down.
+    /// lock taken first), so two barriers never wait for each other. Before parking it takes a
+    /// global transaction on every shard (stage 11A), so no cross-shard transaction is halfway
+    /// through its hops while the shards are parked. `None`: shutting down.
     ///
-    /// Between `barrier` and `release` the caller must not wait on anything else: run the
+    /// Used only where the whole keyspace is needed at one instant: FLUSHDB / FLUSHALL, SAVE,
+    /// the cut of BGSAVE / BGREWRITEAOF, and EXEC of a transaction queueing a server-wide
+    /// command. Between `barrier` and `release` the caller must not wait on anything else: run the
     /// section with `run_now`, which checks that.
     pub async fn barrier(&self) -> Option<BarrierGuard> {
         assert!(!self.in_barrier(), "the barrier is not reentrant");
         let lock = BARRIER_LOCK.lock().await;
+        // Stage 11A: first a global transaction on every shard, so that no transaction is in
+        // the middle of its hops while the shards are parked.
+        let all: BTreeMap<usize, TxKeys> = (0..self.n).map(|i| (i, Vec::new())).collect();
+        let tx = self.tx_begin(all, true).await?;
+        let gid = tx.id;
         let mut parked = Vec::with_capacity(self.n);
         let mut acks = Vec::with_capacity(self.n);
         let mut done = Vec::with_capacity(self.n);
@@ -203,6 +220,7 @@ impl Router {
                     job(s);
                 }
                 s.end_barrier();
+                s.tx_release(gid);
                 s.flush();
                 let _ = done_tx.send(());
             });
@@ -223,12 +241,19 @@ impl Router {
             _lock: lock,
             parked: Rc::clone(&self.parked),
             done: std::mem::take(&mut done),
+            tx,
         })
     }
 
     /// Resume the other shards and wait until each has written its AOF buffer.
     pub async fn release(&self, mut g: BarrierGuard) -> bool {
-        self.local.borrow_mut().end_barrier();
+        {
+            let mut s = self.local.borrow_mut();
+            s.end_barrier();
+            s.tx_release(g.tx.id);
+        }
+        // The parked shards release the global transaction as they resume.
+        g.tx.open = false;
         self.parked.borrow_mut().take();
         let mut ok = true;
         for d in std::mem::take(&mut g.done) {
@@ -237,9 +262,96 @@ impl Router {
         ok
     }
 
+    /// Stage 11A: schedule a transaction on the shards of `keys` (with its intents there) and
+    /// wait until it is active on all of them; its hops may then run (with `ClientState::tx`
+    /// or `TxGuard::id`). Rejected somewhere (a conflicting transaction with a larger id is
+    /// already active there): cancelled everywhere and scheduled again with a new id. `global`:
+    /// conflicts with every key (the global barrier). `None`: shutting down.
+    pub async fn tx_begin(&self, keys: BTreeMap<usize, TxKeys>, global: bool) -> Option<TxGuard> {
+        loop {
+            let id = txn::next_txid();
+            let g = TxGuard {
+                id,
+                shards: keys.keys().copied().collect(),
+                handles: Arc::clone(&self.shards),
+                open: true,
+            };
+            let mut pending = Vec::with_capacity(keys.len());
+            for (&s, ks) in &keys {
+                let (ntx, nrx) = oneshot::channel();
+                let ks = ks.clone();
+                let p = self.submit(s, move |sh| sh.tx_schedule(id, ks, global, ntx));
+                pending.push((p, nrx));
+            }
+            let mut active = Vec::with_capacity(pending.len());
+            let mut rejected = false;
+            for (p, nrx) in pending {
+                match p.get().await? {
+                    true => active.push(nrx),
+                    false => rejected = true,
+                }
+            }
+            if rejected {
+                if !self.tx_end(g).await {
+                    return None;
+                }
+                continue;
+            }
+            for a in active {
+                a.await.ok()?;
+            }
+            return Some(g);
+        }
+    }
+
+    /// The final hop of a transaction: release it on every shard (in parallel).
+    pub async fn tx_end(&self, mut g: TxGuard) -> bool {
+        g.open = false;
+        let id = g.id;
+        let pending: Vec<Pending<()>> = g
+            .shards
+            .iter()
+            .map(|&s| self.submit(s, move |sh| sh.tx_release(id)))
+            .collect();
+        let mut ok = true;
+        for p in pending {
+            ok &= p.get().await.is_some();
+        }
+        ok
+    }
+
     /// Write the local shard's AOF buffer and release its deferred replies.
     pub fn flush_local(&self) {
         self.local.borrow_mut().flush();
+    }
+}
+
+/// A transaction scheduled on some shards (stage 11A). Normally ended by `Router::tx_end` or
+/// by a final hop that releases it (then `release_by_hops`); if it is dropped while still open
+/// (the connection went away while it waited, or a panic) every shard releases it from its
+/// queue.
+pub struct TxGuard {
+    pub id: TxId,
+    shards: Vec<usize>,
+    handles: Arc<Vec<ShardHandle>>,
+    open: bool,
+}
+
+impl TxGuard {
+    /// Its final hops (already sent) release it on every shard.
+    pub fn release_by_hops(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        if self.open {
+            let id = self.id;
+            for &s in &self.shards {
+                drop(self.handles[s].submit(move |sh| sh.tx_release(id)));
+            }
+        }
     }
 }
 
@@ -253,6 +365,8 @@ pub struct BarrierGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
     parked: Parked,
     done: Vec<oneshot::Receiver<()>>,
+    /// The global transaction taken first.
+    tx: TxGuard,
 }
 
 impl Drop for BarrierGuard {
@@ -340,7 +454,7 @@ pub fn run_thread(
     let n = shard.n;
     local.block_on(&rt, async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        let router = Rc::new(Router {
+        let router = Rc::new_cyclic(|me| Router {
             id,
             n,
             local: Rc::new(RefCell::new(shard)),
@@ -348,8 +462,20 @@ pub fn run_thread(
             wake_loop: Rc::new(Notify::new()),
             parked: Rc::new(RefCell::new(None)),
             in_tx: Cell::new(false),
+            me: me.clone(),
         });
         tokio::task::spawn_local(accept_loop(listener, Rc::clone(&router)));
+        // `--replicaof`: the link task runs on the first shard thread.
+        if id == 0
+            && let Some((epoch, host, port)) = crate::repl::take_initial()
+        {
+            tokio::task::spawn_local(crate::repl::replica::run(
+                Rc::clone(&router),
+                epoch,
+                host,
+                port,
+            ));
+        }
         shard_loop(&router, rx).await;
         Ok::<(), io::Error>(())
     })
@@ -384,15 +510,16 @@ fn sleep_until_ms(deadline_ms: Option<u64>, now_ms: u64) -> impl Future<Output =
 }
 
 /// The shard loop: run closures from other threads in batches (then write the AOF and send
-/// the replies), the cron tick, and blocked-client timeouts.
+/// the replies), the cron tick, blocked-client timeouts, and portions of a running snapshot
+/// (stage 10) interleaved with all of that.
 async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
     let queued = Arc::clone(&router.shards[router.id].queued);
     let mut cron = tokio::time::interval(CRON_INTERVAL);
     cron.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let (deadline, now) = {
+        let (deadline, now, snapshot) = {
             let s = router.local.borrow();
-            (s.next_block_deadline(), s.now_ms())
+            (s.next_block_deadline(), s.now_ms(), s.snapshot_state())
         };
         tokio::select! {
             job = rx.recv() => {
@@ -420,6 +547,21 @@ async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
                 s.timeout_blocked();
             }
             _ = router.wake_loop.notified() => {}
+            // A running snapshot: one portion of the walk, then let the connection tasks of
+            // this thread (fast-path commands) and queued jobs run before the next one; wait a
+            // little when the writer is behind.
+            _ = snapshot_turn(snapshot), if snapshot != SnapState::Idle => {
+                router.local.borrow_mut().snapshot_step(SNAPSHOT_SLICE);
+            }
         }
+    }
+}
+
+/// When the next portion of a running snapshot may run: after the other ready tasks of this
+/// thread, or after a short sleep when the writer's queue is full.
+async fn snapshot_turn(state: SnapState) {
+    match state {
+        SnapState::Waiting => tokio::time::sleep(SNAPSHOT_BACKOFF).await,
+        _ => tokio::task::yield_now().await,
     }
 }

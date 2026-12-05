@@ -1,11 +1,14 @@
 //! Command table, dispatch and the per-command context.
 
 mod aofcmd;
+mod collscan;
+pub mod debug;
 mod expire;
 mod hash;
 pub mod keys;
 mod list;
 pub mod pubsub;
+mod replcmd;
 pub mod server;
 mod set;
 mod string;
@@ -82,6 +85,15 @@ pub struct ClientState {
     pub blocked: Option<Blocked>,
     pub subscriptions: HashSet<Bytes>,
     pub patterns: Vec<Bytes>,
+    /// Stage 11A: the commands run as part of this transaction, which already holds intents on
+    /// their keys (they skip the intent check; what they log goes to its AOF group).
+    pub tx: Option<u64>,
+    /// Stage 11C: the replica's pseudo-client applying its master's stream (writes allowed on a
+    /// replica).
+    pub master: bool,
+    /// Stage 11: the connection speaks RESP3 (`HELLO 3`). Handlers always write RESP2; the
+    /// connection converts the reply (`net/resp3.rs`).
+    pub resp3: bool,
 }
 
 impl ClientState {
@@ -100,8 +112,8 @@ impl ClientState {
 pub enum Effect {
     /// Empty every database (FLUSHALL); `lazy`: hand the tables to the background thread.
     FlushAll { lazy: bool },
-    /// BGREWRITEAOF: compact the append-only file.
-    RewriteAof,
+    /// BGSAVE / BGREWRITEAOF with one shard (prepared by the handler): start the snapshot.
+    StartSnapshot(crate::persist::job::Target),
     /// Append `data` to another client's output (PUBLISH).
     Send { client: usize, data: Bytes },
 }
@@ -255,6 +267,7 @@ impl CommandSpec {
             }
             "blmpop" | "bzmpop" => (2, &[]),
             "zunionstore" | "zinterstore" | "zdiffstore" => (2, &[1]),
+            "object" | "debug" => return debug::key_indices(self.name, argv),
             "memory" => {
                 return if n >= 3 && argv[1].eq_ignore_ascii_case(b"USAGE") {
                     vec![2]
@@ -466,7 +479,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     spec("function", -2, A, NOKEY, server::function),
     spec("hello", -1, CmdFlags::empty(), NOKEY, server::hello),
     spec("bgrewriteaof", 1, A, NOKEY, aofcmd::bgrewriteaof),
+    spec("bgsave", -1, A, NOKEY, aofcmd::bgsave),
+    spec("lastsave", 1, R, NOKEY, aofcmd::lastsave),
     spec("memory", -2, R, NOKEY, server::memory),
+    spec("object", -2, R, NOKEY, debug::object),
+    spec("debug", -2, A, NOKEY, debug::debug),
+    // replication (stage 11C; served by the router, see `repl`)
+    spec("replicaof", 3, A, NOKEY, replcmd::not_here),
+    spec("slaveof", 3, A, NOKEY, replcmd::not_here),
+    spec("role", 1, A, NOKEY, replcmd::not_here),
+    spec("wait", 3, A, NOKEY, replcmd::not_here),
+    spec("psync", -3, A, NOKEY, replcmd::not_here),
+    spec("replconf", -1, A, NOKEY, replcmd::not_here),
+    spec("replflush", -4, W, NOKEY, replcmd::replflush),
     // transactions
     spec("multi", 1, TX, NOKEY, tx::multi),
     spec("exec", 1, TX, NOKEY, tx::exec_outside_dispatch),
@@ -571,6 +596,15 @@ impl Runner<'_> {
         argv: &[Bytes],
     ) {
         let dbi = client.db;
+        // Stage 11C, on a replica: writes come only from the master's stream and see expired
+        // keys as live (the master decides when they go); reads hide them.
+        let replica = self.dbs[0].is_replica();
+        if replica {
+            let ignore = spec.flags.contains(CmdFlags::WRITE);
+            self.dbs
+                .iter_mut()
+                .for_each(|d| d.set_expiry_ignored(ignore));
+        }
         let (before, rest) = self.dbs.split_at_mut(dbi);
         let (db, after) = rest.split_first_mut().expect("db index in range");
         let mut ctx = Ctx {
@@ -587,6 +621,11 @@ impl Runner<'_> {
         };
         (spec.handler)(&mut ctx, argv);
         let (dirty, rewrite, effects) = (ctx.dirty, ctx.rewrite.take(), ctx.effects);
+        if replica {
+            self.dbs
+                .iter_mut()
+                .for_each(|d| d.set_expiry_ignored(false));
+        }
         for e in effects {
             match e {
                 Effect::FlushAll { lazy } => self.dbs.iter_mut().for_each(|d| {
@@ -721,7 +760,8 @@ impl Runner<'_> {
             out.error(ERR_OOM);
             return flag(client);
         }
-        if client.in_pubsub() && !spec.flags.contains(CmdFlags::PUBSUB) {
+        // RESP3 clients may run any command while subscribed (stage 11).
+        if client.in_pubsub() && !client.resp3 && !spec.flags.contains(CmdFlags::PUBSUB) {
             out.error(&format!(
                 "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                 spec.name

@@ -3,6 +3,7 @@
 //! each group of pipelined commands, before the next, so replies stay in order), writes
 //! replies, and forwards pub/sub messages pushed by the thread's shard.
 
+use super::resp3;
 use super::router::Step;
 use super::server::Router;
 use crate::cmd::ClientState;
@@ -28,8 +29,13 @@ const MAX_QUEUE: usize = 1024;
 /// Client ids are unique across threads (blocking queues and WATCH lists use them).
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// A fresh client id (also for the replica's pseudo-clients).
+pub fn next_client_id() -> usize {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub async fn serve(mut stream: TcpStream, r: Rc<Router>) {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_client_id();
     let (tx, mut push_rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
     r.local
@@ -73,6 +79,10 @@ async fn run(
     let mut eof = false;
     // Commands parsed but not run yet (a pipeline; the router may group them per shard).
     let mut queue: VecDeque<Vec<Bytes>> = VecDeque::new();
+    // Idle timeout (`timeout`): the last read from or write to the client, and changes of the
+    // setting (a timer armed for the old value would be wrong).
+    let mut last_active = tokio::time::Instant::now();
+    let mut timeout_rx = crate::config::timeout_watch();
     loop {
         // Run every complete command in the buffer.
         loop {
@@ -91,7 +101,24 @@ async fn run(
                 break;
             }
             while !queue.is_empty() {
-                match r.dispatch_next(client, &mut queue, &mut out).await {
+                if let Some(argv) = queue.pop_front_if(|a| is_psync(a)) {
+                    // A replica (stage 11C): this connection becomes its stream.
+                    write_out(stream, r, &mut out).await?;
+                    return crate::repl::master::serve(stream, r, argv, &mut inbuf).await;
+                }
+                // RESP3 (stage 11): the reply is converted after the command, in the protocol
+                // the client has then (HELLO switches it).
+                let shape = queue
+                    .front()
+                    .filter(|a| client.resp3 || is_hello(a))
+                    .map(|a| resp3::shape_of(client, a));
+                let mark = out.len();
+                let step = r.dispatch_next(client, &mut queue, &mut out).await;
+                let shape = shape.filter(|_| client.resp3);
+                if let Some(s) = &shape {
+                    resp3::convert_tail(&mut out, mark, s);
+                }
+                match step {
                     Step::Done => {}
                     Step::Closed => return Ok(()),
                     Step::Blocked(mut rx, shard) => {
@@ -103,7 +130,10 @@ async fn run(
                             tokio::select! {
                                 reply = &mut rx => {
                                     match reply {
-                                        Ok(b) => out.extend_from_slice(&b),
+                                        Ok(b) => match &shape {
+                                            Some(s) => resp3::convert(&b, s, &mut out),
+                                            None => out.extend_from_slice(&b),
+                                        },
                                         Err(_) => return Ok(()),
                                     }
                                     break;
@@ -119,6 +149,7 @@ async fn run(
                     }
                     Step::BlockedMulti(w) => {
                         write_out(stream, r, &mut out).await?;
+                        let mark = out.len();
                         let id = client.id;
                         let served = {
                             let wait = r.wait_multi(&w, client, &mut out);
@@ -135,6 +166,9 @@ async fn run(
                                 }
                             }
                         };
+                        if let Some(s) = &shape {
+                            resp3::convert_tail(&mut out, mark, s);
+                        }
                         match served {
                             Some(true) => {}
                             Some(false) => return Ok(()),
@@ -162,6 +196,10 @@ async fn run(
                 return Ok(());
             }
         }
+        if !out.is_empty() {
+            // Replies count as activity (a client served after a long block is not idle).
+            last_active = tokio::time::Instant::now();
+        }
         write_out(stream, r, &mut out).await?;
         if eof {
             return Ok(());
@@ -170,25 +208,55 @@ async fn run(
             inbuf = BytesMut::with_capacity(READ_CHUNK);
         }
         inbuf.reserve(READ_CHUNK);
+        // Like Redis, subscribers are never timed out (blocked clients wait in the loops above,
+        // replicas are served by `repl::master`).
+        let idle = crate::config::timeout();
+        let idle_on = idle > 0 && !client.in_pubsub();
+        let idle_at = last_active + std::time::Duration::from_secs(idle);
         tokio::select! {
             n = stream.read_buf(&mut inbuf) => match n {
                 Ok(0) => eof = true,
-                Ok(_) => {}
+                Ok(_) => last_active = tokio::time::Instant::now(),
                 Err(_) => return Ok(()),
             },
+            _ = tokio::time::sleep_until(idle_at), if idle_on => return Ok(()),
+            _ = timeout_rx.changed() => {}
             msg = push_rx.recv() => {
                 // `None`: the shard dropped this subscriber (output limit).
                 let Some(m) = msg else { return Ok(()) };
                 let mut n = m.len();
-                out.extend_from_slice(&m);
+                push_message(client, &m, &mut out);
                 while out.len() < FLUSH_AT {
                     let Ok(m) = push_rx.try_recv() else { break };
                     n += m.len();
-                    out.extend_from_slice(&m);
+                    push_message(client, &m, &mut out);
                 }
                 write_out(stream, r, &mut out).await?;
                 pending.fetch_sub(n, Ordering::Relaxed);
+                last_active = tokio::time::Instant::now();
             }
         }
     }
+}
+
+/// `PSYNC replid offset [port]`: the connection belongs to a replica from now on.
+fn is_psync(argv: &[Bytes]) -> bool {
+    argv.len() >= 3 && argv[0].eq_ignore_ascii_case(b"PSYNC")
+}
+
+/// A pub/sub message from the shard: a push in RESP3.
+fn push_message(client: &ClientState, m: &[u8], out: &mut BytesMut) {
+    if client.resp3 {
+        let push = resp3::Shape {
+            first: resp3::S::Push,
+            rest: resp3::S::Push,
+        };
+        resp3::convert(m, &push, out);
+    } else {
+        out.extend_from_slice(m);
+    }
+}
+
+fn is_hello(argv: &[Bytes]) -> bool {
+    argv[0].eq_ignore_ascii_case(b"HELLO")
 }

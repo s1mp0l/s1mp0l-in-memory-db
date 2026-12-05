@@ -2,7 +2,6 @@
 
 use super::string::{format_float, parse_float};
 use super::{Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, parse_i64, wrong_args};
-use crate::glob::glob_match;
 use bytes::Bytes;
 use resp::RespWrite;
 use std::collections::HashMap;
@@ -277,58 +276,7 @@ pub fn hrandfield(ctx: &mut Ctx, argv: &[Bytes]) {
     }
 }
 
-/// HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]
-///
-/// Every call returns the whole (filtered) hash with cursor 0, which the SCAN contract allows.
+/// HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES] (`collscan.rs`).
 pub fn hscan(ctx: &mut Ctx, argv: &[Bytes]) {
-    if std::str::from_utf8(&argv[2])
-        .ok()
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_none()
-    {
-        return ctx.out.error("ERR invalid cursor");
-    }
-    let mut pat: Option<&[u8]> = None;
-    let mut novalues = false;
-    let mut i = 3;
-    while i < argv.len() {
-        let a = &argv[i];
-        let has_arg = i + 1 < argv.len();
-        if a.eq_ignore_ascii_case(b"COUNT") && has_arg {
-            match parse_i64(&argv[i + 1]) {
-                None => return ctx.out.error(ERR_NOT_INT),
-                Some(n) if n < 1 => return ctx.out.error(ERR_SYNTAX),
-                Some(_) => {}
-            }
-            i += 1;
-        } else if a.eq_ignore_ascii_case(b"MATCH") && has_arg {
-            pat = Some(&argv[i + 1][..]).filter(|p| *p != b"*");
-            i += 1;
-        } else if a.eq_ignore_ascii_case(b"NOVALUES") {
-            novalues = true;
-        } else {
-            return ctx.out.error(ERR_SYNTAX);
-        }
-        i += 1;
-    }
-    let h = match ctx.db.get_typed::<Hash>(&argv[1]) {
-        Err(_) => return ctx.out.error(ERR_WRONGTYPE),
-        Ok(h) => h,
-    };
-    let items: Vec<(&Bytes, &Bytes)> = h
-        .into_iter()
-        .flatten()
-        .filter(|(k, _)| pat.is_none_or(|p| glob_match(p, k)))
-        .collect();
-    ctx.out.array_len(2);
-    ctx.out.bulk(b"0");
-    ctx.out
-        .array_len(items.len() * if novalues { 1 } else { 2 });
-    for (k, v) in items {
-        ctx.out.bulk(k);
-        if !novalues {
-            ctx.out.bulk(v);
-        }
-    }
+    super::collscan::xscan(ctx, argv, super::collscan::Kind::Hash);
 }

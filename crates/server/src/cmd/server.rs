@@ -9,8 +9,8 @@ use bytes::Bytes;
 use resp::RespWrite;
 
 pub fn ping(ctx: &mut Ctx, argv: &[Bytes]) {
-    if argv.len() <= 2 && ctx.client.in_pubsub() {
-        // Subscribe mode (RESP2): a push-like two-element array.
+    if argv.len() <= 2 && ctx.client.in_pubsub() && !ctx.client.resp3 {
+        // Subscribe mode (RESP2; RESP3 replies normally): a push-like two-element array.
         ctx.out.array_len(2);
         ctx.out.bulk(b"pong");
         return ctx.out.bulk(argv.get(1).map_or(&b""[..], |a| a));
@@ -68,7 +68,6 @@ const CONFIG: &[(&str, &str)] = &[
     ("maxclients", "10000"),
     ("proto-max-bulk-len", "536870912"),
     ("save", ""),
-    ("timeout", "0"),
 ];
 
 pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
@@ -78,9 +77,7 @@ pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
             return wrong_args(ctx.out, "config|get");
         }
         let mut found: Vec<(&str, String)> = Vec::new();
-        let dynamic = config::NAMES
-            .iter()
-            .map(|&k| (k, config::get(k).expect("listed")));
+        let dynamic = config::all_names().map(|k| (k, config::get(k).expect("listed")));
         let all: Vec<(&str, String)> = CONFIG
             .iter()
             .map(|&(k, v)| (k, v.to_string()))
@@ -103,7 +100,7 @@ pub fn config(ctx: &mut Ctx, argv: &[Bytes]) {
         if argv.len() < 4 || !argv.len().is_multiple_of(2) {
             return wrong_args(ctx.out, "config|set");
         }
-        // Parameters from `config::NAMES` take effect; the others are accepted and ignored.
+        // Parameters from `config::all_names` take effect; the others are accepted and ignored.
         for pair in argv[2..].chunks(2) {
             let name = String::from_utf8_lossy(&pair[0]).to_ascii_lowercase();
             let value = String::from_utf8_lossy(&pair[1]);
@@ -134,6 +131,8 @@ pub struct InfoStats {
     pub threads: usize,
     /// Jobs waiting in each shard's queue (unbounded channels hide overload otherwise).
     pub queue_lens: Vec<usize>,
+    /// Transactions scheduled on each shard (stage 11A).
+    pub tx_queue_lens: Vec<usize>,
 }
 
 pub fn format_info(st: &InfoStats) -> String {
@@ -145,7 +144,9 @@ pub fn format_info(st: &InfoStats) -> String {
         st.threads
     ));
     let queues: Vec<String> = st.queue_lens.iter().map(|n| n.to_string()).collect();
-    s.push_str(&format!("shard_queue_lengths:{}\r\n\r\n", queues.join(",")));
+    s.push_str(&format!("shard_queue_lengths:{}\r\n", queues.join(",")));
+    let txq: Vec<String> = st.tx_queue_lens.iter().map(|n| n.to_string()).collect();
+    s.push_str(&format!("tx_queue_lengths:{}\r\n\r\n", txq.join(",")));
     let used = mem::used_memory() as u64;
     let max = config::maxmemory();
     s.push_str(&format!(
@@ -155,6 +156,8 @@ pub fn format_info(st: &InfoStats) -> String {
         config::policy().name(),
         bg::pending_frees(),
     ));
+    s.push_str(&crate::persist::job::info());
+    s.push_str(&crate::repl::info());
     s.push_str(&format!(
         "# Clients\r\nblocked_clients:{}\r\n\r\n# Stats\r\nevicted_keys:{}\r\nlazyfreed_objects:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
         st.blocked_clients,
@@ -184,6 +187,7 @@ pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
         keys: ctx.db.len(),
         threads: 1,
         queue_lens: vec![0],
+        tx_queue_lens: vec![0],
     };
     ctx.out.bulk(format_info(&st).as_bytes());
 }
@@ -195,9 +199,7 @@ pub fn client(ctx: &mut Ctx, argv: &[Bytes]) {
             return wrong_args(ctx.out, "client|setname");
         }
         if argv[2].iter().any(|&c| !(b'!'..=b'~').contains(&c)) {
-            return ctx
-                .out
-                .error("ERR Client names cannot contain spaces, newlines or special characters.");
+            return ctx.out.error(ERR_BAD_NAME);
         }
         ctx.client.name = (!argv[2].is_empty()).then(|| argv[2].clone());
         ctx.out.simple("OK");
@@ -269,16 +271,18 @@ pub fn memory(ctx: &mut Ctx, argv: &[Bytes]) {
     }
 }
 
-/// HELLO [protover]: only RESP2 is supported; `HELLO 3` is refused with NOPROTO.
+const ERR_BAD_NAME: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
+
+/// HELLO [protover [AUTH username password] [SETNAME clientname]]: `HELLO 3` switches the
+/// connection to RESP3 (the reply map is converted by the connection, `net/resp3.rs`). There
+/// are no users or passwords: AUTH accepts the `default` user with any password, like Redis
+/// without `requirepass`.
 pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
+    let mut ver = None;
     if let Some(v) = argv.get(1) {
         match super::parse_i64(v) {
-            Some(2) => {}
-            Some(3) => {
-                return ctx
-                    .out
-                    .error("NOPROTO sorry, this protocol version is not supported");
-            }
+            Some(n @ 2..=3) => ver = Some(n),
             Some(_) => return ctx.out.error("NOPROTO unsupported protocol version"),
             None => {
                 return ctx
@@ -287,25 +291,63 @@ pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
             }
         }
     }
+    let mut name = None;
+    let mut i = 2;
+    while i < argv.len() {
+        let more = argv.len() - i - 1;
+        if argv[i].eq_ignore_ascii_case(b"AUTH") && more >= 2 {
+            if !argv[i + 1].eq_ignore_ascii_case(b"default") {
+                return ctx
+                    .out
+                    .error("WRONGPASS invalid username-password pair or user is disabled.");
+            }
+            i += 3;
+        } else if argv[i].eq_ignore_ascii_case(b"SETNAME") && more >= 1 {
+            if argv[i + 1].iter().any(|&c| !(b'!'..=b'~').contains(&c)) {
+                return ctx.out.error(ERR_BAD_NAME);
+            }
+            name = Some(argv[i + 1].clone());
+            i += 2;
+        } else {
+            return ctx.out.error(&format!(
+                "ERR Syntax error in HELLO option '{}'",
+                String::from_utf8_lossy(&argv[i]).replace(['\r', '\n'], " ")
+            ));
+        }
+    }
+    if let Some(n) = name {
+        ctx.client.name = (!n.is_empty()).then_some(n);
+    }
+    if let Some(v) = ver {
+        ctx.client.resp3 = v == 3;
+    }
+    // RESP2 form: a flat array; a RESP3 connection gets it as a map.
     ctx.out.array_len(14);
     for (k, v) in [("server", "rudis"), ("version", "7.2.4")] {
         ctx.out.bulk(k.as_bytes());
         ctx.out.bulk(v.as_bytes());
     }
     ctx.out.bulk(b"proto");
-    ctx.out.int(2);
+    ctx.out.int(if ctx.client.resp3 { 3 } else { 2 });
     ctx.out.bulk(b"id");
-    ctx.out.int(0);
+    ctx.out.int(ctx.client.id as i64);
     ctx.out.bulk(b"mode");
     ctx.out.bulk(b"standalone");
     ctx.out.bulk(b"role");
-    ctx.out.bulk(b"master");
+    ctx.out.bulk(if crate::repl::is_replica() {
+        &b"replica"[..]
+    } else {
+        b"master"
+    });
     ctx.out.bulk(b"modules");
     ctx.out.array_len(0);
 }
 
 /// SAVE: synchronous snapshot of every database (the command pauses the loop while it runs).
 pub fn save(ctx: &mut Ctx, _argv: &[Bytes]) {
+    if let Err(e) = crate::persist::job::check_idle_for_save() {
+        return ctx.out.error(&e);
+    }
     let dbs: Vec<&crate::db::Db> = ctx
         .before
         .iter()
@@ -314,7 +356,10 @@ pub fn save(ctx: &mut Ctx, _argv: &[Bytes]) {
         .collect();
     let path = crate::persist::snapshot::config().path();
     match crate::persist::snapshot::save(&path, &dbs) {
-        Ok(()) => ctx.out.simple("OK"),
+        Ok(()) => {
+            crate::persist::job::after_save();
+            ctx.out.simple("OK")
+        }
         Err(e) => ctx.out.error(&format!(
             "ERR snapshot failed: {}",
             e.to_string().replace(['\r', '\n'], " ")

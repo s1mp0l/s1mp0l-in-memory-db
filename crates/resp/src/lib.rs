@@ -193,6 +193,23 @@ pub trait RespWrite {
     fn null(&mut self);
     fn null_array(&mut self);
     fn array_len(&mut self, n: usize);
+    // RESP3 types (`HELLO 3`).
+    /// `%n`: a map of `n` key/value pairs follows.
+    fn map_len(&mut self, n: usize);
+    /// `~n`: a set of `n` elements follows.
+    fn set_header(&mut self, n: usize);
+    /// `>n`: an out-of-band push of `n` elements follows.
+    fn push_len(&mut self, n: usize);
+    /// `_`: the RESP3 null.
+    fn null3(&mut self);
+    /// `,`: a double, already formatted (`1.5`, `inf`, `-inf`, `nan`).
+    fn double_str(&mut self, s: &[u8]);
+    /// `#t` / `#f`.
+    fn boolean(&mut self, b: bool);
+    /// `(`: a big number, as decimal digits.
+    fn big_number(&mut self, digits: &[u8]);
+    /// `=`: a verbatim string with its three-letter format (`txt`, `mkd`).
+    fn verbatim(&mut self, format: &[u8; 3], b: &[u8]);
 }
 
 fn put_prefixed(buf: &mut BytesMut, prefix: u8, n: impl itoa::Integer) {
@@ -229,6 +246,38 @@ impl RespWrite for BytesMut {
     }
     fn array_len(&mut self, n: usize) {
         put_prefixed(self, b'*', n);
+    }
+    fn map_len(&mut self, n: usize) {
+        put_prefixed(self, b'%', n);
+    }
+    fn set_header(&mut self, n: usize) {
+        put_prefixed(self, b'~', n);
+    }
+    fn push_len(&mut self, n: usize) {
+        put_prefixed(self, b'>', n);
+    }
+    fn null3(&mut self) {
+        self.put_slice(b"_\r\n");
+    }
+    fn double_str(&mut self, s: &[u8]) {
+        self.put_u8(b',');
+        self.put_slice(s);
+        self.put_slice(b"\r\n");
+    }
+    fn boolean(&mut self, b: bool) {
+        self.put_slice(if b { b"#t\r\n" } else { b"#f\r\n" });
+    }
+    fn big_number(&mut self, digits: &[u8]) {
+        self.put_u8(b'(');
+        self.put_slice(digits);
+        self.put_slice(b"\r\n");
+    }
+    fn verbatim(&mut self, format: &[u8; 3], b: &[u8]) {
+        put_prefixed(self, b'=', b.len() + 4);
+        self.put_slice(format);
+        self.put_u8(b':');
+        self.put_slice(b);
+        self.put_slice(b"\r\n");
     }
 }
 
@@ -335,6 +384,24 @@ mod tests {
         assert_eq!(
             &b[..],
             b"+OK\r\n-ERR x\r\n:-42\r\n$2\r\nhi\r\n$-1\r\n*-1\r\n*3\r\n"
+        );
+    }
+
+    #[test]
+    fn resp3_writer() {
+        let mut b = BytesMut::new();
+        b.map_len(1);
+        b.set_header(2);
+        b.push_len(3);
+        b.null3();
+        b.double_str(b"1.5");
+        b.boolean(true);
+        b.boolean(false);
+        b.big_number(b"12345678901234567890");
+        b.verbatim(b"txt", b"hi");
+        assert_eq!(
+            &b[..],
+            b"%1\r\n~2\r\n>3\r\n_\r\n,1.5\r\n#t\r\n#f\r\n(12345678901234567890\r\n=6\r\ntxt:hi\r\n"
         );
     }
 

@@ -4,16 +4,21 @@
 //! - Commands whose keys all belong to one shard run there as a whole, with the client state
 //!   moved along (fast path without a channel when it is this thread's shard). This covers
 //!   every single-key command, blocking commands on one shard, WATCH and EXEC of a
-//!   single-shard transaction, and multi-key commands whose keys happen to share a shard.
-//! - `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per shard,
-//!   sent in parallel and merged in argument order (`MSET` is not atomic across shards).
+//!   single-shard transaction, and multi-key commands whose keys happen to share a shard. If a
+//!   cross-shard transaction holds a conflicting intent on one of the keys, the shard answers
+//!   `Exec::Locked` and the command is scheduled as a transaction of that shard (stage 11A).
+//! - Stage 11A, cross-shard transactions (`txn.rs`, `Router::tx_begin`): `MGET`, `MSET`, `DEL`,
+//!   `UNLINK`, `EXISTS` with keys on several shards (one sub-command per shard, sent in
+//!   parallel, merged in argument order; the hop also releases the transaction), other
+//!   multi-key commands (copied to a scratch keyspace, run, written back), `EXEC` of a
+//!   transaction spanning shards, and blocking commands whose keys span shards (they wait on
+//!   every shard involved and retry as a transaction when one of them has data). All atomic.
 //! - Global commands (`DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`, `SCAN`, `RANDOMKEY`, `INFO`,
-//!   `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `PUBSUB`) run on every shard and are merged.
-//! - Everything else that spans shards runs under the global barrier (`Router::barrier`: every
-//!   other shard is parked, this thread does not yield): other multi-key commands (copied to a
-//!   scratch keyspace, run, written back), `EXEC` of a transaction spanning shards or queueing
-//!   a server-wide command, and blocking commands whose keys span shards (they wait on every
-//!   shard involved and retry under the barrier when one of them has data).
+//!   `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `PUBLISH`, `PUBSUB`) run on every shard and are merged.
+//!   `FLUSHDB`, `FLUSHALL`, `SAVE`, the cut of `BGSAVE` / `BGREWRITEAOF`, and `EXEC` of a
+//!   transaction queueing a server-wide command run under the global barrier
+//!   (`Router::barrier`: a global transaction, then every other shard is parked and this
+//!   thread does not yield).
 //! - Pipelines: consecutive single-shard commands already parsed are sent as one message per
 //!   shard (`dispatch_next`); replies are reassembled in the original order.
 //!
@@ -27,9 +32,11 @@ use crate::cmd::{
 };
 use crate::db::{Db, NUM_DBS};
 use crate::evict::ERR_OOM;
+use crate::persist::job::{self, Kind};
 use crate::persist::snapshot;
 use crate::shard::KeyState;
 use crate::shard::{Exec, Oom, shard_of};
+use crate::txn::{self, Mode, TxId, TxKeys};
 use crate::{config, mem};
 use bytes::{Bytes, BytesMut};
 use resp::RespWrite;
@@ -81,9 +88,12 @@ const GLOBAL: &[&str] = &[
     "randomkey",
     "info",
     "save",
+    "bgsave",
     "bgrewriteaof",
     "publish",
     "pubsub",
+    // A master shard's FLUSHALL / FLUSHDB on a replica (stage 11C).
+    "replflush",
 ];
 
 /// Commands that need the pub/sub table of the connection's own thread.
@@ -108,6 +118,7 @@ fn lite(client: &ClientState) -> ClientState {
     ClientState {
         id: client.id,
         db: client.db,
+        tx: client.tx,
         ..Default::default()
     }
 }
@@ -152,12 +163,15 @@ impl Router {
     /// keys, all on one shard, that does not block, is not server-wide and does not change the
     /// client state, sent outside MULTI and subscribe mode.
     fn group_target(&self, client: &ClientState, argv: &[Bytes]) -> Option<usize> {
-        if client.multi.is_some() || client.in_pubsub() {
+        // A RESP3 reply is converted per command (`conn.rs`): no groups.
+        if client.multi.is_some() || client.in_pubsub() || client.resp3 {
             return None;
         }
         let spec = cmd::table().lookup(argv.first()?)?;
         if !arity_ok(spec, argv.len())
             || spec.flags.contains(CmdFlags::BLOCKING)
+            // A replica refuses client writes one by one (`repl::intercept`).
+            || (spec.flags.contains(CmdFlags::WRITE) && crate::repl::is_replica() && !client.master)
             || spec.flags.contains(CmdFlags::NO_QUEUE)
             || GLOBAL.contains(&spec.name)
             || THREAD_LOCAL.contains(&spec.name)
@@ -242,6 +256,9 @@ impl Router {
         argv: Vec<Bytes>,
         out: &mut BytesMut,
     ) -> Step {
+        if let Some(step) = crate::repl::intercept(self, client, &argv, out).await {
+            return step;
+        }
         if self.n == 1 {
             return self.exec_on(0, client, argv, out).await;
         }
@@ -256,10 +273,12 @@ impl Router {
             // Unknown command or wrong arity: the error is produced locally.
             _ => return self.exec_on(self.id, client, argv, out).await,
         };
-        let in_tx = self.in_tx.get();
+        let in_tx = self.in_tx(client);
         if !in_tx {
             let queueing = client.multi.is_some() && !spec.flags.contains(CmdFlags::NO_QUEUE);
-            if queueing || (client.in_pubsub() && !spec.flags.contains(CmdFlags::PUBSUB)) {
+            if queueing
+                || (client.in_pubsub() && !client.resp3 && !spec.flags.contains(CmdFlags::PUBSUB))
+            {
                 return self.exec_on(self.id, client, argv, out).await;
             }
         }
@@ -281,6 +300,9 @@ impl Router {
                 }
             }
             name if GLOBAL.contains(&name) => return self.global(name, client, argv, out).await,
+            "debug" if argv.len() >= 2 && cmd::debug::is_global(&argv[1]) => {
+                return self.debug_global(argv, out).await;
+            }
             _ => {}
         }
         let idx = spec.key_indices(&argv);
@@ -315,15 +337,44 @@ impl Router {
         mut argv: Vec<Bytes>,
         out: &mut BytesMut,
     ) -> Step {
-        let mut oom = if self.in_tx.get() {
+        let mut oom = if self.in_tx(client) {
             Oom::Ignore
         } else if self.n > 1 {
             Oom::Ask
         } else {
             Oom::Local
         };
+        let mut locked = false;
         loop {
-            let res = if i == self.id {
+            let res = if locked {
+                // Stage 11A: a transaction holds one of its keys. Wait for the turn as a
+                // transaction of shard `i`; the hop runs the command and releases it.
+                let keys = txn::command_keys(client, &argv).unwrap_or_default();
+                let Some(g) = self.tx_begin(BTreeMap::from([(i, keys)]), false).await else {
+                    return Step::Closed;
+                };
+                let id = g.id;
+                let mut c = std::mem::take(client);
+                c.tx = Some(id);
+                let p = self.submit(i, move |s| {
+                    let mut o = BytesMut::new();
+                    let r = s.execute(&mut c, &argv, &mut o, oom);
+                    s.tx_release(id);
+                    (c, argv, o, r)
+                });
+                g.release_by_hops();
+                let Some((mut c, a, o, r)) = p.get().await else {
+                    return Step::Closed;
+                };
+                c.tx = None;
+                *client = c;
+                argv = a;
+                out.extend_from_slice(&o);
+                if i == self.id && matches!(r, Exec::Blocked(_)) {
+                    self.wake_loop.notify_one();
+                }
+                r
+            } else if i == self.id {
                 let r = self.local.borrow_mut().execute(client, &argv, out, oom);
                 if matches!(r, Exec::Blocked(_)) {
                     // The shard loop must recompute its timeout.
@@ -348,6 +399,7 @@ impl Router {
             match res {
                 Exec::Done => return Step::Done,
                 Exec::Blocked(rx) => return Step::Blocked(rx, i),
+                Exec::Locked => locked = true,
                 Exec::NeedMemory => {
                     let Some(freed) = self.evict_elsewhere(i).await else {
                         return Step::Closed;
@@ -419,7 +471,11 @@ impl Router {
     }
 
     /// EXEC. A transaction whose queued and watched keys all belong to one shard runs there
-    /// (atomic on its own). Otherwise it runs under the global barrier.
+    /// (atomic on its own; it waits for its turn there if a cross-shard transaction holds one
+    /// of its keys). One that queues a server-wide command runs under the global barrier. Any
+    /// other one is a cross-shard transaction (stage 11A): intents on every key it queues
+    /// (shared for read-only commands) and on the watched keys, then its commands run while
+    /// other shards keep serving every other key.
     async fn exec_tx(
         &self,
         client: &mut ClientState,
@@ -437,19 +493,25 @@ impl Router {
             return self.exec_on(self.id, client, argv, out).await;
         }
         let mut shards = BTreeSet::new();
+        let mut keys: BTreeMap<usize, TxKeys> = BTreeMap::new();
         let mut global = false;
         for (spec, a) in &m.queued {
             global |= GLOBAL.contains(&spec.name);
             if THREAD_LOCAL.contains(&spec.name) {
                 shards.insert(self.id);
             }
-            shards.extend(
-                spec.key_indices(a)
-                    .into_iter()
-                    .map(|i| shard_of(&a[i], self.n)),
-            );
+            let mode = txn::mode_of(spec);
+            for i in spec.key_indices(a) {
+                let s = shard_of(&a[i], self.n);
+                shards.insert(s);
+                txn::add_key(keys.entry(s).or_default(), a[i].clone(), mode);
+            }
         }
-        shards.extend(client.watched.iter().map(|(_, k)| shard_of(k, self.n)));
+        for (_, k) in &client.watched {
+            let s = shard_of(k, self.n);
+            shards.insert(s);
+            txn::add_key(keys.entry(s).or_default(), k.clone(), Mode::Shared);
+        }
         if !global && shards.len() <= 1 {
             let target = shards.first().copied().unwrap_or(self.id);
             return self.exec_on(target, client, argv, out).await;
@@ -470,28 +532,46 @@ impl Router {
                 }
             }
         }
-        let Some(g) = self.barrier().await else {
+        if global {
+            let Some(g) = self.barrier().await else {
+                return Step::Closed;
+            };
+            let step = run_now(self.exec_section(client, m, out, true));
+            if !self.release(g).await {
+                return Step::Closed;
+            }
+            return step;
+        }
+        let Some(g) = self.tx_begin(keys, false).await else {
             return Step::Closed;
         };
-        let step = run_now(self.exec_section(client, m, out));
-        if !self.release(g).await {
+        client.tx = Some(g.id);
+        let step = Box::pin(self.exec_section(client, m, out, false)).await;
+        client.tx = None;
+        if !self.tx_end(g).await {
             return Step::Closed;
         }
         step
     }
 
-    /// The body of a cross-shard EXEC, under the barrier: check the watches on their shards,
-    /// then route every queued command as if sent alone (blocking ones do not block).
+    /// The body of a cross-shard EXEC, under the barrier (`barrier`) or with the intents of the
+    /// transaction `client.tx` held: check the watches on their shards, then route every queued
+    /// command as if sent alone (blocking ones do not block).
     async fn exec_section(
         &self,
         client: &mut ClientState,
         m: MultiState,
         out: &mut BytesMut,
+        barrier: bool,
     ) -> Step {
         let id = client.id;
+        let pending: Vec<Pending<bool>> = by_shard(std::mem::take(&mut client.watched), self.n)
+            .into_iter()
+            .map(|(s, keys)| self.submit(s, move |sh| sh.check_watches(id, &keys)))
+            .collect();
         let mut failed = false;
-        for (s, keys) in by_shard(std::mem::take(&mut client.watched), self.n) {
-            match self.submit(s, move |sh| sh.check_watches(id, &keys)).now() {
+        for p in pending {
+            match p.get().await {
                 None => return Step::Closed,
                 Some(f) => failed |= f,
             }
@@ -502,7 +582,8 @@ impl Router {
         }
         out.array_len(m.queued.len());
         let deny = std::mem::replace(&mut client.deny_blocking, true);
-        self.in_tx.set(true);
+        // Under the barrier nothing else runs on this thread, so a thread-wide flag will do.
+        self.in_tx.set(barrier);
         let mut step = Step::Done;
         for (_, argv) in m.queued {
             // Boxed: `route` can come back here (it is what calls `exec_tx`).
@@ -514,6 +595,21 @@ impl Router {
         self.in_tx.set(false);
         client.deny_blocking = deny;
         step
+    }
+
+    /// Running the commands of a cross-shard transaction (stage 11A or under the barrier).
+    fn in_tx(&self, client: &ClientState) -> bool {
+        self.in_tx.get() || client.tx.is_some()
+    }
+
+    /// Intents on the keys `idx` of `argv`, by shard.
+    fn tx_keys(&self, argv: &[Bytes], idx: &[usize], mode: Mode) -> BTreeMap<usize, TxKeys> {
+        let mut m: BTreeMap<usize, TxKeys> = BTreeMap::new();
+        for &i in idx {
+            let s = shard_of(&argv[i], self.n);
+            txn::add_key(m.entry(s).or_default(), argv[i].clone(), mode);
+        }
+        m
     }
 
     /// A multi-key command whose keys live on several shards (RENAME, SMOVE, LMOVE, COPY,
@@ -528,8 +624,11 @@ impl Router {
         idx: &[usize],
         out: &mut BytesMut,
     ) -> Step {
-        if self.in_barrier() {
-            return match self.gather(spec, client, &argv, idx, out, false) {
+        if self.in_barrier() || client.tx.is_some() {
+            return match self
+                .gather(spec, client, &argv, idx, out, false, client.tx)
+                .await
+            {
                 Gathered::Closed => Step::Closed,
                 _ => Step::Done,
             };
@@ -544,11 +643,14 @@ impl Router {
                 Some(true) => {}
             }
         }
-        let Some(g) = self.barrier().await else {
+        let keys = self.tx_keys(&argv, idx, txn::mode_of(spec));
+        let Some(g) = self.tx_begin(keys, false).await else {
             return Step::Closed;
         };
-        let r = self.gather(spec, client, &argv, idx, out, false);
-        if !self.release(g).await {
+        let r = self
+            .gather(spec, client, &argv, idx, out, false, Some(g.id))
+            .await;
+        if !self.tx_end(g).await {
             return Step::Closed;
         }
         match r {
@@ -558,10 +660,11 @@ impl Router {
     }
 
     /// Copy the keys of `argv` from their shards, run the command on a scratch keyspace, and
-    /// write back the keys it changed. Must run under the barrier (every hop is in place). With
-    /// `may_block` a blocking command that finds nothing returns `Gathered::Blocked` without
-    /// changing anything or replying.
-    fn gather(
+    /// write back the keys it changed. Runs with the intents of transaction `tx` held on the keys
+    /// (or under the barrier, `tx` then `None`). With `may_block` a blocking command that finds
+    /// nothing returns `Gathered::Blocked` without changing anything or replying.
+    #[allow(clippy::too_many_arguments)]
+    async fn gather(
         &self,
         spec: &CommandSpec,
         client: &ClientState,
@@ -569,6 +672,7 @@ impl Router {
         idx: &[usize],
         out: &mut BytesMut,
         may_block: bool,
+        tx: Option<TxId>,
     ) -> Gathered {
         // COPY src dst DB n: the destination is in database n.
         let copy_db = (spec.name == "copy")
@@ -593,10 +697,19 @@ impl Router {
         }
         let mut scratch: Vec<Db> = (0..NUM_DBS).map(|_| Db::new()).collect();
         let now = self.local.borrow().now_ms();
-        scratch.iter_mut().for_each(|d| d.set_now(now));
+        // A replica: expired keys are live for the master's writes, hidden from reads.
+        let replica = crate::repl::is_replica();
+        scratch.iter_mut().for_each(|d| {
+            d.set_now(now);
+            d.set_replica(replica);
+        });
         let mut before: Vec<(usize, KeyState)> = Vec::new();
-        for (s, keys) in groups {
-            let Some(states) = self.submit(s, move |sh| sh.read_keys(keys)).now() else {
+        let reads: Vec<(usize, Pending<Vec<KeyState>>)> = groups
+            .into_iter()
+            .map(|(s, keys)| (s, self.submit(s, move |sh| sh.read_keys(keys))))
+            .collect();
+        for (s, p) in reads {
+            let Some(states) = p.get().await else {
                 return Gathered::Closed;
             };
             for st in states {
@@ -625,22 +738,21 @@ impl Router {
                 writes.entry(s).or_default().push((db, k, new));
             }
         }
-        for (s, items) in writes {
-            if self
-                .submit(s, move |sh| sh.write_keys(items))
-                .now()
-                .is_none()
-            {
-                return Gathered::Closed;
-            }
+        let pending: Vec<Pending<()>> = writes
+            .into_iter()
+            .map(|(s, items)| self.submit(s, move |sh| sh.write_keys(items, tx)))
+            .collect();
+        if wait_all(pending).await.is_none() {
+            return Gathered::Closed;
         }
         out.extend_from_slice(&o);
         Gathered::Done
     }
 
-    /// A blocking command whose keys span shards. Under the barrier: try it; if it would block,
-    /// register the client on every shard owning one of the keys it waits on (each shard
-    /// notifies it when such a key has data, and keeps that key for it until it retries).
+    /// A blocking command whose keys span shards, as a transaction with intents on its keys:
+    /// try it; if it would block, register the client on every shard owning one of the keys it
+    /// waits on (each shard notifies it when such a key has data, and keeps that key for it
+    /// until it retries).
     async fn block_multi(
         &self,
         spec: &'static CommandSpec,
@@ -649,10 +761,12 @@ impl Router {
         idx: Vec<usize>,
         out: &mut BytesMut,
     ) -> Step {
-        let Some(g) = self.barrier().await else {
+        let keys = self.tx_keys(&argv, &idx, Mode::Exclusive);
+        let Some(g) = self.tx_begin(keys, false).await else {
             return Step::Closed;
         };
-        let step = match self.gather(spec, client, &argv, &idx, out, true) {
+        let tx = Some(g.id);
+        let step = match self.gather(spec, client, &argv, &idx, out, true, tx).await {
             Gathered::Done => Step::Done,
             Gathered::Closed => Step::Closed,
             Gathered::Blocked(b) => {
@@ -663,15 +777,15 @@ impl Router {
                 }
                 let shards: Vec<usize> = keys.keys().copied().collect();
                 let (id, db, kind) = (client.id, b.db, b.kind);
-                let mut ok = true;
-                for (n, (s, ks)) in keys.into_iter().enumerate() {
-                    let nf = Arc::clone(&notify);
-                    ok &= self
-                        .submit(s, move |sh| sh.block_remote(id, db, ks, kind, nf, n == 0))
-                        .now()
-                        .is_some();
-                }
-                if ok {
+                let pending: Vec<Pending<()>> = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, (s, ks))| {
+                        let nf = Arc::clone(&notify);
+                        self.submit(s, move |sh| sh.block_remote(id, db, ks, kind, nf, n == 0))
+                    })
+                    .collect();
+                if wait_all(pending).await.is_some() {
                     Step::BlockedMulti(MultiWait {
                         spec,
                         argv,
@@ -686,7 +800,7 @@ impl Router {
                 }
             }
         };
-        if !self.release(g).await {
+        if !self.tx_end(g).await {
             return Step::Closed;
         }
         step
@@ -694,7 +808,8 @@ impl Router {
 
     /// Wait until a client blocked on several shards is served or times out; the reply is
     /// appended to `out`. False: shutting down. Cancel-safe at its await points (the
-    /// connection drops it when the peer goes away, then calls `cancel_multi`).
+    /// connection drops it when the peer goes away, then calls `cancel_multi`; a transaction
+    /// in progress is released by its guard).
     pub async fn wait_multi(
         &self,
         w: &MultiWait,
@@ -723,26 +838,30 @@ impl Router {
                     return true;
                 }
             }
-            let Some(g) = self.barrier().await else {
+            let keys = self.tx_keys(&w.argv, &w.idx, Mode::Exclusive);
+            let Some(g) = self.tx_begin(keys, false).await else {
                 return false;
             };
-            let served = match self.gather(w.spec, client, &w.argv, &w.idx, out, true) {
+            let tx = Some(g.id);
+            let served = match self
+                .gather(w.spec, client, &w.argv, &w.idx, out, true, tx)
+                .await
+            {
                 Gathered::Blocked(_) => Some(false),
                 Gathered::Closed => None,
                 Gathered::Done => {
-                    // Written back first, then the held keys are offered to the next waiters.
+                    // Written back first, then the held keys are offered to the next waiters
+                    // (served once the transaction ends).
                     let id = client.id;
-                    let mut ok = true;
-                    for &s in &w.shards {
-                        ok &= self
-                            .submit(s, move |sh| sh.cancel_blocked(id))
-                            .now()
-                            .is_some();
-                    }
-                    ok.then_some(true)
+                    let pending: Vec<Pending<bool>> = w
+                        .shards
+                        .iter()
+                        .map(|&s| self.submit(s, move |sh| sh.cancel_blocked(id)))
+                        .collect();
+                    wait_all(pending).await.map(|_| true)
                 }
             };
-            if !self.release(g).await {
+            if !self.tx_end(g).await {
                 return false;
             }
             match served {
@@ -766,7 +885,9 @@ impl Router {
     }
 
     /// MGET / MSET / DEL / UNLINK / EXISTS with keys on several shards: one sub-command per
-    /// shard, sent in parallel, merged in argument order.
+    /// shard, sent in parallel, merged in argument order. Atomic (stage 11A): a transaction with
+    /// intents on the keys (shared for MGET and EXISTS) whose single hop per shard runs the
+    /// sub-command and releases it there.
     async fn split(
         &self,
         name: &str,
@@ -787,11 +908,36 @@ impl Router {
             }
             g.1.push(pos);
         }
-        let base = lite(client);
-        let oom = if self.in_tx.get() {
-            Oom::Ignore
-        } else {
-            Oom::Local
+        let mut oom = Oom::Ignore;
+        let mut guard = None;
+        if !self.in_tx(client) && !self.in_barrier() {
+            // All or nothing: memory is checked once for the whole MSET.
+            if pairs && over_limit() {
+                match self.evict_elsewhere(self.n).await {
+                    None => return Step::Closed,
+                    Some(false) => {
+                        out.error(ERR_OOM);
+                        return Step::Done;
+                    }
+                    Some(true) => {}
+                }
+            }
+            let mode = if matches!(name, "mget" | "exists") {
+                Mode::Shared
+            } else {
+                Mode::Exclusive
+            };
+            let Some(g) = self.tx_begin(self.tx_keys(argv, idx, mode), false).await else {
+                return Step::Closed;
+            };
+            guard = Some(g);
+        } else if !self.in_tx(client) {
+            oom = Oom::Local;
+        }
+        let release = guard.as_ref().map(|g| g.id);
+        let base = ClientState {
+            tx: release.or(client.tx),
+            ..lite(client)
         };
         let mut pending = Vec::with_capacity(groups.len());
         let mut positions = Vec::with_capacity(groups.len());
@@ -800,9 +946,15 @@ impl Router {
             pending.push(self.submit(s, move |sh| {
                 let mut o = BytesMut::new();
                 sh.execute(&mut c, &sub, &mut o, oom);
+                if let Some(id) = release {
+                    sh.tx_release(id);
+                }
                 o.freeze()
             }));
             positions.push(pos);
+        }
+        if let Some(g) = guard {
+            g.release_by_hops();
         }
         let mut replies = Vec::with_capacity(pending.len());
         for p in pending {
@@ -852,9 +1004,9 @@ impl Router {
                 .all(move |s| s.dbs[db].len())
                 .await
                 .map(|v| out.int(v.iter().sum::<usize>() as i64)),
-            "flushdb" | "flushall" => {
+            "flushdb" | "flushall" | "replflush" => {
                 let id = client.id;
-                self.all(move |s| {
+                let f = move |s: &mut crate::shard::Shard| {
                     let mut c = ClientState {
                         id,
                         db,
@@ -863,9 +1015,21 @@ impl Router {
                     let mut o = BytesMut::new();
                     s.execute(&mut c, &argv, &mut o, Oom::Local);
                     o.freeze()
-                })
-                .await
-                .map(|v| out.extend_from_slice(&v[0]))
+                };
+                // Under the global barrier: no transaction is halfway through its keys.
+                let v = if self.in_barrier() {
+                    self.all(f).await
+                } else {
+                    let Some(g) = self.barrier().await else {
+                        return Step::Closed;
+                    };
+                    let v = run_now(self.all(f));
+                    if !self.release(g).await {
+                        return Step::Closed;
+                    }
+                    v
+                };
+                v.map(|v| out.extend_from_slice(&v[0]))
             }
             "keys" => {
                 let pat = argv[1].clone();
@@ -888,6 +1052,7 @@ impl Router {
                             s.blocked_clients(),
                             s.pubsub().channel_names(None),
                             s.pubsub().pattern_names(),
+                            s.tx_queue_len(),
                         )
                     })
                     .await;
@@ -902,14 +1067,14 @@ impl Router {
                         keys: v.iter().map(|x| x.0).sum(),
                         threads: self.n,
                         queue_lens: self.shards.iter().map(|h| h.queue_len()).collect(),
+                        tx_queue_lens: v.iter().map(|x| x.4).collect(),
                     };
                     out.bulk(format_info(&st).as_bytes());
                 })
             }
             "save" => return self.save(out).await,
-            "bgrewriteaof" => self.all(|s| s.rewrite_aof()).await.map(|_| {
-                out.simple("Background append only file rewriting started");
-            }),
+            "bgrewriteaof" => return self.bg_job(Kind::Rewrite, &argv, out).await,
+            "bgsave" => return self.bg_job(Kind::Save, &argv, out).await,
             "publish" => {
                 let (ch, msg) = (argv[1].clone(), argv[2].clone());
                 self.all(move |s| s.publish(&ch, &msg))
@@ -918,6 +1083,44 @@ impl Router {
             }
             "pubsub" => return self.pubsub(client, argv, out).await,
             _ => unreachable!("not a global command: {name}"),
+        };
+        match done {
+            Some(()) => Step::Done,
+            None => Step::Closed,
+        }
+    }
+
+    /// `DEBUG DIGEST` (XOR of the shards' digests) and `DEBUG RELOAD` (every shard reloads its
+    /// values) with several shards.
+    async fn debug_global(&self, argv: Vec<Bytes>, out: &mut BytesMut) -> Step {
+        let done = if argv[1].eq_ignore_ascii_case(b"DIGEST") {
+            if argv.len() != 2 {
+                return self
+                    .exec_on(self.id, &mut ClientState::default(), argv, out)
+                    .await;
+            }
+            self.all(|s| cmd::debug::digest_dbs(s.dbs.iter()))
+                .await
+                .map(|v| {
+                    let mut acc = [0u8; 20];
+                    v.iter().for_each(|d| cmd::debug::xor_into(&mut acc, d));
+                    out.bulk(cmd::debug::hex(&acc).as_bytes());
+                })
+        } else {
+            self.all(|s| {
+                s.dbs
+                    .iter_mut()
+                    .try_for_each(|d| d.reload_values())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map(|v| match v.into_iter().find_map(Result::err) {
+                None => out.simple("OK"),
+                Some(e) => out.error(&format!(
+                    "ERR Error trying to load the RDB dump: {}",
+                    e.replace(['\r', '\n'], " ")
+                )),
+            })
         };
         match done {
             Some(()) => Step::Done,
@@ -990,12 +1193,31 @@ impl Router {
         Step::Done
     }
 
-    /// SAVE: every shard serializes its records (in parallel, each at its own instant: the
-    /// file is not a point-in-time image across shards), then the file is written off the
-    /// shard threads (on this thread when inside a cross-shard transaction: the barrier section
-    /// must not wait; the file is then a point-in-time image).
+    /// SAVE: every shard serializes its records under the global barrier (one point in time;
+    /// stage 11A, before that each shard at its own instant), then the file is written off the
+    /// shard threads (on this thread when inside a transaction holding the barrier: the section
+    /// must not wait).
     async fn save(&self, out: &mut BytesMut) -> Step {
-        let Some(parts) = self.all(|s| snapshot::serialize_dbs(&s.dbs)).await else {
+        if let Err(e) = job::check_idle_for_save() {
+            out.error(&e);
+            return Step::Done;
+        }
+        let serialize = |s: &mut crate::shard::Shard| snapshot::serialize_dbs(&s.dbs);
+        // Under the global barrier: one point in time across shards, and no transaction is
+        // halfway through its keys (stage 11A).
+        let parts = if self.in_barrier() {
+            self.all(serialize).await
+        } else {
+            let Some(g) = self.barrier().await else {
+                return Step::Closed;
+            };
+            let parts = run_now(self.all(serialize));
+            if !self.release(g).await {
+                return Step::Closed;
+            }
+            parts
+        };
+        let Some(parts) = parts else {
             return Step::Closed;
         };
         let path = snapshot::config().path();
@@ -1006,13 +1228,86 @@ impl Router {
             tokio::task::spawn_blocking(write).await
         };
         match res {
-            Ok(Ok(())) => out.simple("OK"),
+            Ok(Ok(())) => {
+                job::after_save();
+                out.simple("OK")
+            }
             Ok(Err(e)) => out.error(&format!(
                 "ERR snapshot failed: {}",
                 e.to_string().replace(['\r', '\n'], " ")
             )),
             Err(e) => out.error(&format!("ERR snapshot failed: {e}")),
         }
+        Step::Done
+    }
+
+    /// BGSAVE / BGREWRITEAOF with several shards (stage 10). The job is prepared off the shard
+    /// threads (file names; for a rewrite, the new incr files listed in the manifest), then
+    /// every shard takes its cut under the global barrier: the snapshot is one point in time
+    /// across shards. Inside a cross-shard EXEC (the barrier is already held) each shard
+    /// starts right after the transaction instead (at its next flush), so the cut and the AOF
+    /// switch never split a transaction; the cuts are then not simultaneous.
+    async fn bg_job(&self, kind: Kind, argv: &[Bytes], out: &mut BytesMut) -> Step {
+        if kind == Kind::Save
+            && (argv.len() > 2 || (argv.len() == 2 && !argv[1].eq_ignore_ascii_case(b"SCHEDULE")))
+        {
+            out.error("ERR syntax error");
+            return Step::Done;
+        }
+        let n = self.n;
+        let prepare = move || match kind {
+            Kind::Save => job::prepare_save(n).map(Some),
+            Kind::Rewrite => job::prepare_rewrite(n),
+        };
+        let prepared = if self.in_barrier() {
+            prepare()
+        } else {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .unwrap_or_else(|e| Err(format!("ERR {e}")))
+        };
+        let reply = match kind {
+            Kind::Save => "Background saving started",
+            Kind::Rewrite => "Background append only file rewriting started",
+        };
+        let targets = match prepared {
+            Err(e) => {
+                out.error(&e);
+                return Step::Done;
+            }
+            Ok(None) => {
+                eprintln!("rudis: BGREWRITEAOF ignored: appendonly is off");
+                out.simple(reply);
+                return Step::Done;
+            }
+            Ok(Some(t)) => t,
+        };
+        if self.in_barrier() {
+            for (i, t) in targets.into_iter().enumerate() {
+                if self
+                    .submit(i, move |s| s.request_snapshot(t))
+                    .now()
+                    .is_none()
+                {
+                    return Step::Closed;
+                }
+            }
+        } else {
+            let Some(g) = self.barrier().await else {
+                // Shutting down: the shards that never start leave the job unfinished; the
+                // process is exiting anyway.
+                return Step::Closed;
+            };
+            let mut ok = true;
+            for (i, t) in targets.into_iter().enumerate() {
+                ok &= self.submit(i, move |s| s.start_snapshot(t)).now().is_some();
+            }
+            ok &= self.release(g).await;
+            if !ok {
+                return Step::Closed;
+            }
+        }
+        out.simple(reply);
         Step::Done
     }
 
@@ -1056,6 +1351,15 @@ impl Router {
             None => Step::Closed,
         }
     }
+}
+
+/// Wait for every hop (`None`: a shard is shutting down).
+async fn wait_all<R>(pending: Vec<Pending<R>>) -> Option<Vec<R>> {
+    let mut out = Vec::with_capacity(pending.len());
+    for p in pending {
+        out.push(p.get().await?);
+    }
+    Some(out)
 }
 
 /// End of the RESP value starting at `pos` (replies produced by this server).

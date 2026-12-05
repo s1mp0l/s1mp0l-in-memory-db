@@ -35,3 +35,11 @@ impl Clock for ManualClock {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// A clock shared between a test and the shards it drives.
+#[cfg(test)]
+impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
+    fn now_ms(&self) -> u64 {
+        (**self).now_ms()
+    }
+}

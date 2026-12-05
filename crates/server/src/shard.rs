@@ -13,11 +13,15 @@ use crate::db::{BlockKind, Db, NUM_DBS, Value, free_value};
 use crate::evict::{self, Evictor};
 use crate::mem;
 use crate::persist::aof::{self, Aof, AofConfig};
+use crate::persist::job::{self, Chunk, Target};
+use crate::persist::manifest::ShardFiles;
+use crate::txn::{self, TxId, TxKeys, TxTable};
 use bytes::{Bytes, BytesMut};
 use resp::RespWrite;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 use xxhash_rust::xxh3::xxh3_64;
@@ -32,6 +36,10 @@ pub fn shard_of(key: &[u8], n: usize) -> usize {
 }
 
 const REHASH_BUDGET: Duration = Duration::from_millis(1);
+/// Entries visited per `Db::snapshot_step` call (the time budget is checked in between).
+const SNAPSHOT_STEP: usize = 128;
+/// Serialized records a shard may hold beyond the writer's queue before it waits for the writer.
+const SNAPSHOT_HIGH_WATER: usize = 8 * 1024 * 1024;
 /// Max time per cron tick spent on active expiry (25% of the 100 ms period).
 const EXPIRE_BUDGET: Duration = Duration::from_millis(25);
 /// Output limit for messages pushed to a subscriber (Redis `client-output-buffer-limit pubsub`
@@ -53,6 +61,34 @@ impl PushTx {
     pub fn new(tx: mpsc::UnboundedSender<Bytes>, pending: Arc<AtomicUsize>) -> Self {
         PushTx { tx, pending }
     }
+}
+
+/// What the shard loop does about a running snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapState {
+    Idle,
+    /// Walk the next portion as soon as other work allows.
+    Running,
+    /// The writer is behind: wait a little before the next portion.
+    Waiting,
+}
+
+enum Pump {
+    Sent,
+    Full,
+    Gone,
+}
+
+/// This shard's part of a running background snapshot.
+struct ShardSnap {
+    /// Blocks of records to the writer thread (bounded).
+    tx: std::sync::mpsc::SyncSender<Chunk>,
+    started: Instant,
+    /// The last portion stopped because the writer's queue was full.
+    waiting: bool,
+    /// Test builds only: a full copy of the live data at the cut, to compare the file with.
+    #[cfg(test)]
+    copy: Vec<Vec<(Bytes, Value, Option<u64>)>>,
 }
 
 /// A client blocked on keys of this shard.
@@ -97,6 +133,9 @@ pub enum Exec {
     /// Nothing ran: memory is over the limit, this shard cannot evict, and the command would be
     /// refused (see `Oom::Ask`).
     NeedMemory,
+    /// Nothing ran: a transaction holds a conflicting intent on one of its keys (stage 11A).
+    /// The router schedules it as a transaction of this shard, to run in its turn.
+    Locked,
 }
 
 pub struct Shard {
@@ -107,7 +146,14 @@ pub struct Shard {
     clock: Box<dyn Clock + Send>,
     evictor: Evictor,
     aof: Option<Aof>,
-    want_rewrite: bool,
+    /// Snapshot epoch: entries changed from now on get this version (stage 10).
+    epoch: u64,
+    /// The running background snapshot (BGSAVE / BGREWRITEAOF), if any.
+    snap: Option<ShardSnap>,
+    /// A snapshot to start at the next `flush` (requested inside a cross-shard transaction).
+    pending_snap: Option<Target>,
+    /// Entries per `Db::snapshot_step` call (`SNAPSHOT_STEP`; tests use small portions).
+    snap_step: usize,
     /// Subscriptions of the connections served by this thread.
     pubsub: PubSub,
     /// Clients blocked on keys of this shard, by client id.
@@ -117,6 +163,12 @@ pub struct Shard {
     /// Replies to send once the AOF buffer is written (`flush`).
     deferred: Vec<Box<dyn FnOnce() + Send>>,
     last_cron: Instant,
+    /// Transactions scheduled here and their intents on keys (stage 11A).
+    txs: TxTable,
+    /// This shard is inside the global barrier: commands skip the intent check.
+    in_barrier: bool,
+    /// Keys with data for blocked clients whose command waits for a transaction to end.
+    stalled: Vec<(usize, Bytes)>,
     /// Set by the shutdown message; the shard loop exits after the current batch.
     pub stopping: bool,
 }
@@ -137,13 +189,19 @@ impl Shard {
             clock,
             evictor: Evictor::new(),
             aof: None,
-            want_rewrite: false,
+            epoch: 0,
+            snap: None,
+            pending_snap: None,
+            snap_step: SNAPSHOT_STEP,
             pubsub: PubSub::default(),
             waiters: HashMap::new(),
             clients: HashMap::new(),
             deferred: Vec::new(),
             last_cron: Instant::now(),
             stopping: false,
+            txs: TxTable::default(),
+            in_barrier: false,
+            stalled: Vec::new(),
         }
     }
 
@@ -153,36 +211,21 @@ impl Shard {
 
     // ---------------------------------------------------------------- persistence
 
-    /// Replay this shard's AOF file (startup, before `enable_aof`).
-    pub fn load_aof(&mut self, path: &std::path::Path) -> Result<aof::LoadStats, String> {
-        aof::load(path, &mut self.dbs, &*self.clock)
+    /// Load this shard's part of a multi-part AOF: base, then incr files (startup, before
+    /// `enable_aof`).
+    pub fn load_aof(
+        &mut self,
+        dir: &std::path::Path,
+        files: &ShardFiles,
+    ) -> Result<(usize, aof::LoadStats), String> {
+        aof::load_shard(dir, files, &mut self.dbs, &*self.clock)
     }
 
-    /// Start appending to this shard's AOF file.
-    pub fn enable_aof(&mut self, cfg: AofConfig) -> std::io::Result<()> {
-        let path = cfg.shard_path(self.id, self.n);
-        self.aof = Some(Aof::open(cfg, path)?);
+    /// Start appending to `path` (this shard's current incr file).
+    pub fn enable_aof(&mut self, cfg: AofConfig, path: std::path::PathBuf) -> std::io::Result<()> {
+        self.aof = Some(Aof::open(cfg, path, self.id)?);
         self.dbs.iter_mut().for_each(|d| d.log_deletes = true);
         Ok(())
-    }
-
-    /// Compact this shard's AOF now (BGREWRITEAOF; the shard pauses while it runs).
-    pub fn rewrite_aof(&mut self) {
-        self.want_rewrite = false;
-        let Some(aof) = &mut self.aof else {
-            eprintln!("rudis: BGREWRITEAOF ignored: appendonly is off");
-            return;
-        };
-        match aof.rewrite(&self.dbs) {
-            Ok(s) => eprintln!(
-                "rudis: AOF rewrite of shard {} done: {} keys, {} bytes, paused {:.1} ms",
-                self.id,
-                s.keys,
-                s.bytes,
-                s.elapsed.as_secs_f64() * 1000.0
-            ),
-            Err(e) => eprintln!("rudis: AOF rewrite of shard {} failed: {e}", self.id),
-        }
     }
 
     /// Append `DEL` for every key the server deleted by itself (expiry, eviction).
@@ -200,19 +243,232 @@ impl Shard {
         self.deferred.push(f);
     }
 
-    /// Write the AOF buffer out (running a pending rewrite first), then release the replies
-    /// that waited for it. Called by the shard loop after every batch of jobs and by a
-    /// connection of this thread before it writes replies of fast-path commands.
+    /// Write the AOF buffer out, then release the replies that waited for it. Called by the
+    /// shard loop after every batch of jobs and by a connection of this thread before it writes
+    /// replies of fast-path commands. Full blocks of a running snapshot go to its writer here.
     pub fn flush(&mut self) {
-        if self.want_rewrite {
-            self.rewrite_aof();
+        if let Some(t) = self.pending_snap.take() {
+            self.start_snapshot(t);
         }
+        self.pump_snapshot(false);
         if let Some(aof) = &mut self.aof {
             aof.flush();
         }
         for f in std::mem::take(&mut self.deferred) {
             f();
         }
+    }
+
+    // ---------------------------------------------------------------- snapshot (stage 10)
+
+    /// Start this shard's part of a background snapshot job (BGSAVE, BGREWRITEAOF). Called
+    /// between commands (never inside an AOF group with commands already logged): the cut is
+    /// taken here, and for an AOF rewrite the log switches to the new incr file at the same
+    /// moment, so the new base plus the new incr file hold exactly the state.
+    pub fn start_snapshot(&mut self, t: Target) {
+        if self.snap.is_some() {
+            // Not expected (one job at a time); the new job fails.
+            job::fail_part("a snapshot is already running".into());
+            return;
+        }
+        if let Some(incr) = t.incr {
+            let switched = match &mut self.aof {
+                Some(aof) => aof.switch(incr).map_err(|e| e.to_string()),
+                None => Err("appendonly is off".to_string()),
+            };
+            if let Err(e) = switched {
+                eprintln!("rudis: shard {}: cannot switch the AOF: {e}", self.id);
+                job::fail_part(e);
+                return;
+            }
+        }
+        let tx = job::spawn_writer(t.path, self.id);
+        self.begin_snapshot(tx);
+    }
+
+    /// Take the cut and start streaming records to `tx`.
+    fn begin_snapshot(&mut self, tx: std::sync::mpsc::SyncSender<Chunk>) {
+        self.refresh_time();
+        let now = self.clock.now_ms();
+        let cut = self.epoch;
+        self.epoch += 1;
+        for (i, db) in self.dbs.iter_mut().enumerate() {
+            db.begin_snapshot(i, cut, now);
+        }
+        self.snap = Some(ShardSnap {
+            tx,
+            started: Instant::now(),
+            waiting: false,
+            #[cfg(test)]
+            copy: self
+                .dbs
+                .iter()
+                .map(|d| {
+                    d.live_entries()
+                        .map(|(k, e)| (k.clone(), e.value.clone(), e.expire_at))
+                        .collect()
+                })
+                .collect(),
+        });
+    }
+
+    /// Stage 11C: the cut of a replication full sync (under the global barrier). The shard gets
+    /// a log if it has none (appendonly off: the log then only feeds the backlog), writes out
+    /// what it logged before the cut, and starts streaming its records to `tx`.
+    pub fn start_sync(&mut self, tx: std::sync::mpsc::SyncSender<Chunk>) {
+        if self.aof.is_none() {
+            self.aof = Some(Aof::feed_only(self.id));
+            self.dbs.iter_mut().for_each(|d| d.log_deletes = true);
+        }
+        self.log_deletes();
+        if let Some(aof) = &mut self.aof {
+            aof.cut();
+        }
+        self.begin_snapshot(tx);
+    }
+
+    /// Stage 11C: this shard belongs to a replica (or a master again): see `Db::set_replica`.
+    pub fn set_replica(&mut self, on: bool) {
+        self.dbs.iter_mut().for_each(|d| d.set_replica(on));
+    }
+
+    /// Start a snapshot at the next `flush`, after the running transaction.
+    pub fn request_snapshot(&mut self, t: Target) {
+        self.pending_snap = Some(t);
+    }
+
+    pub fn snapshot_state(&self) -> SnapState {
+        match &self.snap {
+            None => SnapState::Idle,
+            Some(s) if s.waiting => SnapState::Waiting,
+            Some(_) => SnapState::Running,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn snapshot_active(&self) -> bool {
+        self.snap.is_some()
+    }
+
+    /// One portion of the snapshot walk, about `budget` long (run by the shard loop between
+    /// batches of client commands). Finishes the snapshot when the walk is complete. The walk
+    /// stops early, without blocking, when the writer is behind (`SnapState::Waiting`). Returns
+    /// whether a snapshot is still running.
+    pub fn snapshot_step(&mut self, budget: Duration) -> bool {
+        if self.snap.is_none() {
+            return false;
+        }
+        let start = Instant::now();
+        let mut i = 0;
+        loop {
+            match self.pump_snapshot(false) {
+                Pump::Gone => return false,
+                Pump::Full => return self.set_waiting(true),
+                Pump::Sent => {}
+            }
+            while i < self.dbs.len() && self.dbs[i].snapshot_step(self.snap_step) {
+                i += 1;
+            }
+            if i == self.dbs.len() {
+                break;
+            }
+            if start.elapsed() >= budget {
+                return self.set_waiting(false);
+            }
+        }
+        // The walk is complete: nothing new can be added. Hand over the rest, then finish.
+        match self.pump_snapshot(true) {
+            Pump::Gone => return false,
+            Pump::Full => return self.set_waiting(true),
+            Pump::Sent => {}
+        }
+        let records: u64 = self
+            .dbs
+            .iter_mut()
+            .filter_map(|d| d.snapshot().map(|s| s.records))
+            .sum();
+        let s = self.snap.as_ref().expect("checked");
+        match s.tx.try_send(Chunk::Finish { records }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return self.set_waiting(true),
+            Err(TrySendError::Disconnected(_)) => {
+                self.abort_snapshot();
+                return false;
+            }
+        }
+        let s = self.snap.take().expect("checked");
+        for db in &mut self.dbs {
+            db.end_snapshot();
+        }
+        eprintln!(
+            "rudis: shard {} snapshot walk done: {records} keys in {:.1} ms",
+            self.id,
+            s.started.elapsed().as_secs_f64() * 1000.0
+        );
+        false
+    }
+
+    fn set_waiting(&mut self, waiting: bool) -> bool {
+        if let Some(s) = &mut self.snap {
+            s.waiting = waiting;
+        }
+        true
+    }
+
+    /// Hand serialized records to the writer: blocks of at least `job::CHUNK` bytes, or
+    /// everything with `all`, without waiting while the writer's queue is full (`Pump::Full`:
+    /// the rest stays buffered). Only when the records buffered here pass `SNAPSHOT_HIGH_WATER`
+    /// (writes during the snapshot save old values faster than the disk takes them) does it
+    /// wait: the shard slows down rather than buffering without limit.
+    fn pump_snapshot(&mut self, all: bool) -> Pump {
+        let Some(snap) = &self.snap else {
+            return Pump::Sent;
+        };
+        let mut buffered: usize = self
+            .dbs
+            .iter_mut()
+            .filter_map(|d| d.snapshot().map(|s| s.buf.len()))
+            .sum();
+        let mut res = Pump::Sent;
+        for db in &mut self.dbs {
+            let Some(s) = db.snapshot() else { continue };
+            if s.buf.len() < job::CHUNK && !(all && !s.buf.is_empty()) {
+                continue;
+            }
+            let b = std::mem::take(&mut s.buf);
+            let n = b.len();
+            let sent = if buffered > SNAPSHOT_HIGH_WATER {
+                snap.tx.send(Chunk::Data(b)).is_ok()
+            } else {
+                match snap.tx.try_send(Chunk::Data(b)) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(Chunk::Data(b))) => {
+                        s.buf = b;
+                        res = Pump::Full;
+                        break;
+                    }
+                    Err(_) => false,
+                }
+            };
+            if !sent {
+                res = Pump::Gone;
+                break;
+            }
+            buffered -= n;
+        }
+        if matches!(res, Pump::Gone) {
+            eprintln!("rudis: shard {}: snapshot writer failed", self.id);
+            self.abort_snapshot();
+        }
+        res
+    }
+
+    /// Drop the running snapshot (its writer sees the channel close and fails the job).
+    fn abort_snapshot(&mut self) {
+        for db in &mut self.dbs {
+            db.end_snapshot();
+        }
+        self.snap = None;
     }
 
     // ---------------------------------------------------------------- execution
@@ -233,7 +489,10 @@ impl Shard {
     /// steady state each shard ends up holding about `maxmemory / N`.
     pub fn evict_to_limit(&mut self) -> bool {
         let limit = config::maxmemory();
+        // A replica does not evict (Redis `replica-ignore-maxmemory`): its master does, and
+        // the deletions arrive as `DEL`.
         limit == 0
+            || self.dbs[0].is_replica()
             || self.evictor.perform(
                 &mut self.dbs,
                 limit,
@@ -252,6 +511,9 @@ impl Shard {
         out: &mut BytesMut,
         oom: Oom,
     ) -> Exec {
+        if self.must_wait(client, argv) {
+            return Exec::Locked;
+        }
         self.refresh_time();
         let local_fail = !self.evict_to_limit();
         let oom = match oom {
@@ -274,7 +536,7 @@ impl Shard {
             oom,
             self.waiters.len(),
         );
-        self.log_command(&outcome.log);
+        self.log_command(client.tx, &outcome.log);
         self.apply_effects(effects);
         let res = match client.blocked.take() {
             Some(b) => {
@@ -294,12 +556,25 @@ impl Shard {
         res
     }
 
-    fn log_command(&mut self, log: &[(usize, Vec<Bytes>)]) {
+    /// Log what a command changed; a command of transaction `tx` logs to its group instead.
+    fn log_command(&mut self, tx: Option<TxId>, log: &[(usize, Vec<Bytes>)]) {
         if self.aof.is_none() {
             return;
         }
         // Evictions and expiries not attributed to a command come first.
         self.log_deletes();
+        if let Some(buf) = tx.and_then(|t| self.txs.log_of(t)) {
+            // The group gets its own MULTI / EXEC (an EXEC run inside logs them too).
+            for (db, cmd) in log {
+                if !(cmd.len() == 1
+                    && (cmd[0].eq_ignore_ascii_case(b"MULTI")
+                        || cmd[0].eq_ignore_ascii_case(b"EXEC")))
+                {
+                    buf.feed(*db, cmd);
+                }
+            }
+            return;
+        }
         let aof = self.aof.as_mut().expect("checked");
         for (db, cmd) in log {
             aof.feed(*db, cmd);
@@ -309,7 +584,7 @@ impl Shard {
     fn apply_effects(&mut self, effects: Vec<Effect>) {
         for e in effects {
             match e {
-                Effect::RewriteAof => self.want_rewrite = true,
+                Effect::StartSnapshot(t) => self.start_snapshot(t),
                 Effect::FlushAll { .. } => {}
                 Effect::Send { client, data } => self.push(client, data),
             }
@@ -391,10 +666,25 @@ impl Shard {
                         notify.notify_one();
                         break;
                     }
+                    if self.waiter_locked(&w.blocked.argv) {
+                        // A transaction holds one of its keys: served when it ends (the ones
+                        // behind it wait too, to keep the order).
+                        self.stalled.push((dbi, k.clone()));
+                        break;
+                    }
                     self.wake(id);
                 }
             }
         }
+    }
+
+    /// Whether the blocked command `argv` must not run now: a transaction holds an intent on one
+    /// of its keys (it would see or change the transaction's keys in the middle of it).
+    fn waiter_locked(&self, argv: &[Bytes]) -> bool {
+        !self.txs.is_empty()
+            && !self.in_barrier
+            && txn::command_keys(&ClientState::default(), argv)
+                .is_some_and(|keys| keys.iter().any(|(k, m)| self.txs.conflicts(k, *m)))
     }
 
     /// Remove the waiter and take it out of every blocking queue.
@@ -431,7 +721,7 @@ impl Shard {
             false,
             self.waiters.len(),
         );
-        self.log_command(&outcome.log);
+        self.log_command(None, &outcome.log);
         self.apply_effects(effects);
         match client.blocked.take() {
             // Still nothing to take: keep waiting with the same reply channel.
@@ -536,22 +826,39 @@ impl Shard {
     /// Copies of the live values (with expiry) of `keys` (pairs of database and key).
     pub fn read_keys(&mut self, keys: Vec<(usize, Bytes)>) -> Vec<KeyState> {
         self.refresh_time();
-        keys.into_iter()
+        // On a replica the command is either the master's write (expired keys are live) or a
+        // read whose scratch keyspace hides them again.
+        self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(true));
+        let states = keys
+            .into_iter()
             .map(|(db, k)| {
                 let v = self.dbs[db].lookup_with_ttl(&k);
                 (db, k, v)
             })
-            .collect()
+            .collect();
+        self.dbs
+            .iter_mut()
+            .for_each(|d| d.set_expiry_ignored(false));
+        states
     }
 
     /// Write back keys changed by a command run elsewhere (`None` deletes). Logged to the AOF
     /// as `DEL` plus the value's rewrite form; watchers and blocked clients see a change.
-    pub fn write_keys(&mut self, items: Vec<KeyState>) {
+    /// With `tx` the log goes to that transaction's group.
+    pub fn write_keys(&mut self, items: Vec<KeyState>, tx: Option<TxId>) {
         self.refresh_time();
         self.log_deletes();
         for (db, k, v) in items {
-            if let Some(aof) = &mut self.aof {
-                aof.feed_key(db, &k, v.as_ref().map(|(v, t)| (v, *t)));
+            let value = v.as_ref().map(|(v, t)| (v, *t));
+            if self.aof.is_some() {
+                match tx.and_then(|t| self.txs.log_of(t)) {
+                    Some(buf) => buf.feed_key(db, &k, value),
+                    None => {
+                        if let Some(aof) = &mut self.aof {
+                            aof.feed_key(db, &k, value);
+                        }
+                    }
+                }
             }
             match v {
                 None => {
@@ -588,15 +895,66 @@ impl Shard {
     /// The global barrier reached this shard: what it logs until `end_barrier` is one group
     /// for the AOF loader (`MULTI` / `EXEC` if more than one command).
     pub fn begin_barrier(&mut self) {
+        self.in_barrier = true;
         if let Some(aof) = &mut self.aof {
             aof.begin_multi();
         }
     }
 
     pub fn end_barrier(&mut self) {
+        self.in_barrier = false;
         if let Some(aof) = &mut self.aof {
             aof.end_multi();
         }
+    }
+
+    // ---------------------------------------------------------------- transactions (11A)
+
+    /// Whether a command outside any transaction must wait: one of its keys carries a
+    /// conflicting intent of a scheduled transaction (`txn::TxTable::conflicts`). One branch
+    /// when no transaction is scheduled here (the usual fast path).
+    fn must_wait(&self, client: &ClientState, argv: &[Bytes]) -> bool {
+        if self.txs.is_empty() || self.in_barrier || client.tx.is_some() {
+            return false;
+        }
+        txn::command_keys(client, argv)
+            .is_some_and(|keys| keys.iter().any(|(k, m)| self.txs.conflicts(k, *m)))
+    }
+
+    /// Queue transaction `id` here with its intents on `keys` (see `TxTable::schedule`).
+    pub fn tx_schedule(
+        &mut self,
+        id: TxId,
+        keys: TxKeys,
+        global: bool,
+        notify: oneshot::Sender<()>,
+    ) -> bool {
+        self.txs.schedule(id, keys, global, notify)
+    }
+
+    /// Transaction `id` ended here (or was cancelled; nothing if it is not scheduled here):
+    /// append its AOF group, drop its intents (activating the transactions waiting for it), and
+    /// serve the blocked clients that waited for its keys.
+    pub fn tx_release(&mut self, id: TxId) {
+        let Some(log) = self.txs.remove(id) else {
+            return;
+        };
+        self.log_deletes();
+        if let Some(aof) = &mut self.aof {
+            aof.append_group(log);
+        }
+        if !self.stalled.is_empty() {
+            for (db, k) in std::mem::take(&mut self.stalled) {
+                self.dbs[db].signal_ready(&k);
+            }
+            self.refresh_time();
+            self.serve_ready_keys();
+        }
+    }
+
+    /// Transactions scheduled here (INFO `tx_queue_lengths`).
+    pub fn tx_queue_len(&self) -> usize {
+        self.txs.len()
     }
 
     // ---------------------------------------------------------------- pipelines
@@ -604,7 +962,8 @@ impl Shard {
     /// Run consecutive pipelined commands of one connection whose keys all belong to this shard
     /// (one message instead of one per command). Returns the replies and the end offset of
     /// each one. It stops before a command that needs memory freed on other shards first
-    /// (`Exec::NeedMemory`); the connection runs the rest one by one.
+    /// (`Exec::NeedMemory`) or one that must wait for a transaction (`Exec::Locked`); the
+    /// connection runs the rest one by one.
     pub fn execute_batch(
         &mut self,
         id: usize,
@@ -621,7 +980,7 @@ impl Shard {
         for argv in cmds {
             match self.execute(&mut c, argv, &mut out, Oom::Ask) {
                 Exec::Done => ends.push(out.len()),
-                Exec::NeedMemory => break,
+                Exec::NeedMemory | Exec::Locked => break,
                 Exec::Blocked(_) => {
                     // Not expected: blocking commands are not batched.
                     self.cancel_blocked(id);
@@ -651,7 +1010,12 @@ impl Shard {
             db.rehash_for(left);
         }
         let deadline = Instant::now() + EXPIRE_BUDGET;
-        for db in &mut self.dbs {
+        // `DEBUG SET-ACTIVE-EXPIRE 0` turns the active cycle off.
+        for db in self
+            .dbs
+            .iter_mut()
+            .filter(|_| crate::config::active_expire())
+        {
             if Instant::now() >= deadline {
                 break;
             }
@@ -663,6 +1027,263 @@ impl Shard {
         self.flush();
         if let Some(aof) = &mut self.aof {
             aof.tick();
+        }
+    }
+}
+
+/// Stage 10 correctness check: a snapshot taken under random writes, deletes, expiry,
+/// eviction and flushes holds exactly the data of the cut (the test-only copy taken there).
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::persist::snapshot::deserialize_entry;
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.below(100) < pct
+        }
+    }
+
+    type Image = BTreeMap<(usize, Bytes), (Value, Option<u64>)>;
+
+    struct World {
+        clock: Arc<ManualClock>,
+        shards: Vec<Shard>,
+        rng: Rng,
+        keys: u64,
+    }
+
+    impl World {
+        fn key(&mut self) -> String {
+            format!("k{}", self.rng.below(self.keys))
+        }
+
+        /// A key owned by the same shard as `k`.
+        fn key_near(&mut self, k: &str) -> String {
+            let n = self.shards.len();
+            loop {
+                let o = self.key();
+                if shard_of(o.as_bytes(), n) == shard_of(k.as_bytes(), n) {
+                    return o;
+                }
+            }
+        }
+
+        fn db(&mut self) -> usize {
+            // Mostly database 0, so that the walk of one table is long.
+            if self.rng.chance(70) {
+                0
+            } else {
+                self.rng.below(4) as usize
+            }
+        }
+
+        fn run(&mut self, db: usize, args: &[String]) {
+            let argv: Vec<Bytes> = args.iter().map(|a| Bytes::from(a.clone())).collect();
+            let i = args
+                .get(1)
+                .map_or(0, |k| shard_of(k.as_bytes(), self.shards.len()));
+            let mut c = ClientState {
+                db,
+                ..Default::default()
+            };
+            let mut out = BytesMut::new();
+            self.shards[i].execute(&mut c, &argv, &mut out, Oom::Ignore);
+        }
+
+        fn random_write(&mut self, db: usize) {
+            let k = self.key();
+            let v = format!("v{}", self.rng.next() % 1000);
+            let n = self.rng.below(1000).to_string();
+            let ttl = (1 + self.rng.below(50)).to_string();
+            let cmd: Vec<String> = match self.rng.below(24) {
+                0 | 1 => vec!["SET".into(), k, v],
+                2 => vec!["SET".into(), k, v, "PX".into(), ttl],
+                3 => vec!["APPEND".into(), k, v],
+                4 => vec!["DEL".into(), k],
+                5 => vec!["UNLINK".into(), k],
+                6 => vec!["GETDEL".into(), k],
+                7 => vec!["PEXPIRE".into(), k, ttl],
+                8 => vec!["PERSIST".into(), k],
+                9 => vec!["INCR".into(), format!("n{}", self.rng.below(5))],
+                10 => vec!["RPUSH".into(), k, v, n],
+                11 => vec!["LPOP".into(), k],
+                12 => vec!["HSET".into(), k, n, v],
+                13 => vec!["HDEL".into(), k, n],
+                14 => vec!["SADD".into(), k, n, v],
+                15 => vec!["SREM".into(), k, n],
+                16 => vec!["ZADD".into(), k, n, v],
+                17 => vec!["ZINCRBY".into(), k, "1.5".into(), v],
+                18 => {
+                    let o = self.key_near(&k);
+                    vec!["RENAME".into(), k, o]
+                }
+                19 => {
+                    let o = self.key_near(&k);
+                    vec!["COPY".into(), k, o, "REPLACE".into()]
+                }
+                20 => vec!["MOVE".into(), k, self.rng.below(4).to_string()],
+                21 => vec!["GET".into(), k],
+                22 => vec!["SETRANGE".into(), k, "3".into(), v],
+                _ => {
+                    // Eviction of a random key (the evictor deletes through `Db::evict`).
+                    let i = shard_of(k.as_bytes(), self.shards.len());
+                    self.shards[i].dbs[db].evict(k.as_bytes());
+                    return;
+                }
+            };
+            self.run(db, &cmd);
+        }
+
+        fn populate(&mut self) {
+            for _ in 0..self.keys * 2 {
+                let db = self.db();
+                self.random_write(db);
+            }
+            // A big collection (freed lazily when deleted).
+            let mut big = vec!["SADD".to_string(), "k1".to_string()];
+            big.extend((0..200).map(|i| format!("m{i}")));
+            self.run(0, &big);
+            // Keys already expired at the cut must not be in the image.
+            for _ in 0..10 {
+                let k = self.key();
+                self.run(0, &["SET".into(), k, "old".into(), "PX".into(), "1".into()]);
+            }
+            self.clock.advance(5);
+        }
+    }
+
+    /// Decode the records a shard streamed: (db, key) -> (value, expiry); a key twice fails.
+    fn decode(rx: std::sync::mpsc::Receiver<Chunk>) -> Image {
+        let mut data = Vec::new();
+        let mut finished = None;
+        for c in rx.try_iter() {
+            match c {
+                Chunk::Data(b) => data.extend_from_slice(&b),
+                Chunk::Finish { records } => finished = Some(records),
+            }
+        }
+        data.push(0xFF); // EOF marker
+        let mut img = Image::new();
+        let mut cur = &data[..];
+        while let Some((db, k, e)) = deserialize_entry(&mut cur).unwrap() {
+            let dup = img.insert((db, k.clone()), (e.value, e.expire_at));
+            assert!(
+                dup.is_none(),
+                "key {k:?} of db {db} written twice: {dup:?} then {:?}",
+                img.get(&(db, k.clone()))
+            );
+        }
+        assert!(cur.is_empty());
+        assert_eq!(
+            finished,
+            Some(img.len() as u64),
+            "records reported by the shard"
+        );
+        img
+    }
+
+    fn copy_image(s: &ShardSnap) -> Image {
+        let mut img = Image::new();
+        for (db, entries) in s.copy.iter().enumerate() {
+            for (k, v, t) in entries {
+                img.insert((db, k.clone()), (v.clone(), *t));
+            }
+        }
+        img
+    }
+
+    fn one_run(seed: u64, n: usize) {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let mut w = World {
+            shards: (0..n)
+                .map(|i| Shard::with_clock(i, n, Box::new(Arc::clone(&clock))))
+                .collect(),
+            clock,
+            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            keys: 0,
+        };
+        w.keys = 20 + w.rng.below(400);
+        w.populate();
+        let mut rxs = Vec::new();
+        let mut copies = Vec::new();
+        for s in &mut w.shards {
+            let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+            s.begin_snapshot(tx);
+            copies.push(copy_image(s.snap.as_ref().unwrap()));
+            rxs.push(rx);
+        }
+        let mut rounds = 0;
+        while w.shards.iter().any(|s| s.snapshot_active()) {
+            rounds += 1;
+            assert!(rounds < 100_000, "the snapshot never finishes");
+            for _ in 0..w.rng.below(6) {
+                let db = w.db();
+                w.random_write(db);
+            }
+            match w.rng.below(100) {
+                0 => {
+                    let db = w.db();
+                    let lazy = if w.rng.chance(50) { "ASYNC" } else { "SYNC" };
+                    let k = w.key();
+                    let i = shard_of(k.as_bytes(), n);
+                    let mut c = ClientState {
+                        db,
+                        ..Default::default()
+                    };
+                    let argv = vec![Bytes::from("FLUSHDB"), Bytes::from(lazy)];
+                    w.shards[i].execute(&mut c, &argv, &mut BytesMut::new(), Oom::Ignore);
+                }
+                1 if w.rng.chance(30) => {
+                    let i = w.rng.below(n as u64) as usize;
+                    let argv = vec![Bytes::from("FLUSHALL")];
+                    let mut c = ClientState::default();
+                    w.shards[i].execute(&mut c, &argv, &mut BytesMut::new(), Oom::Ignore);
+                }
+                2..=20 => w.clock.advance(w.rng.below(20)),
+                21..=25 => {
+                    let i = w.rng.below(n as u64) as usize;
+                    w.shards[i].cron(); // active expiry
+                }
+                _ => {}
+            }
+            let i = w.rng.below(n as u64) as usize;
+            w.shards[i].snap_step = 1 + w.rng.below(16) as usize;
+            w.shards[i].snapshot_step(Duration::ZERO);
+        }
+        for (i, rx) in rxs.into_iter().enumerate() {
+            let got = decode(rx);
+            assert_eq!(got.len(), copies[i].len(), "seed {seed} n {n} shard {i}");
+            assert!(
+                got == copies[i],
+                "seed {seed} n {n} shard {i}: image differs"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_equals_copy_at_cut_one_shard() {
+        for seed in 0..1000 {
+            one_run(seed, 1);
+        }
+    }
+
+    #[test]
+    fn snapshot_equals_copy_at_cut_four_shards() {
+        for seed in 0..1000 {
+            one_run(seed + 1_000_000, 4);
         }
     }
 }

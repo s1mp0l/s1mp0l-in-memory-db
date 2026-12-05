@@ -24,16 +24,42 @@ pub fn threads() -> usize {
         .unwrap_or(1)
 }
 
-/// AOF files of a server started by the tests in `dir`: `appendonly.aof` with one shard, else
-/// one `appendonly.aof.<i>-of-<n>` per shard.
+/// AOF files of a server started by the tests in `dir`, from its manifest
+/// (`appendonly.aof.manifest`): `(base, incr files)` per shard.
+#[allow(dead_code)] // only the AOF tests use it
+pub fn aof_manifest(
+    dir: &std::path::Path,
+) -> Vec<(Option<std::path::PathBuf>, Vec<std::path::PathBuf>)> {
+    let text = std::fs::read_to_string(dir.join("appendonly.aof.manifest")).unwrap();
+    let mut shards = vec![(None, Vec::new()); threads()];
+    for l in text.lines().skip(1) {
+        let w: Vec<&str> = l.splitn(3, ' ').collect();
+        match w[0] {
+            "base" => shards[w[1].parse::<usize>().unwrap()].0 = Some(dir.join(w[2])),
+            "incr" => shards[w[1].parse::<usize>().unwrap()]
+                .1
+                .push(dir.join(w[2])),
+            _ => {}
+        }
+    }
+    shards
+}
+
+/// The AOF file each shard currently appends to (the last incr file of the manifest).
 #[allow(dead_code)] // only the AOF tests use it
 pub fn aof_paths(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let n = threads();
-    if n == 1 {
-        return vec![dir.join("appendonly.aof")];
-    }
-    (0..n)
-        .map(|i| dir.join(format!("appendonly.aof.{i}-of-{n}")))
+    aof_manifest(dir)
+        .into_iter()
+        .map(|(_, mut incrs)| incrs.pop().unwrap())
+        .collect()
+}
+
+/// Every file of the AOF (bases and incr files of all shards).
+#[allow(dead_code)] // only the AOF tests use it
+pub fn aof_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    aof_manifest(dir)
+        .into_iter()
+        .flat_map(|(b, incrs)| b.into_iter().chain(incrs))
         .collect()
 }
 
@@ -52,6 +78,12 @@ fn free_port() -> u16 {
 }
 
 impl TestServer {
+    /// Process id (tests stop and resume the server with signals).
+    #[allow(dead_code)]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     #[allow(dead_code)] // not every test binary starts a plain server
     pub fn start() -> Self {
         Self::start_with(&[])

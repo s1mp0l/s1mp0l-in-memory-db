@@ -29,10 +29,11 @@ Ignored by tags: tests needing `DEBUG`.
 | Area | Reason |
 | --- | --- |
 | `INCRBYFLOAT` precision | Redis uses 80-bit `long double`; rudis uses `f64` rounded to 15 significant digits, so results with more than 15 digits differ. |
-| `LCS`, `SETBIT`/`GETBIT`/`BITCOUNT`, `OBJECT`, `DEBUG` | Not implemented. |
+| `LCS`, `SETBIT`/`GETBIT`/`BITCOUNT` | Not implemented. |
+| `OBJECT`, `DEBUG` | Stage 11: encoding names are derived from thresholds, `OBJECT REFCOUNT` is always 1, `OBJECT FREQ` is an error (no LFU); `DEBUG` has the subcommands the Tcl suite uses, `DEBUG DIGEST` values differ from Redis (see "Stage 11" below). |
 | `CLIENT UNBLOCK`, `CLIENT ID`, `SWAPDB`, keyspace notifications, sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) | Not implemented (`PUBSUB SHARDCHANNELS`/`SHARDNUMSUB` reply empty). |
-| `HELLO` | `HELLO`/`HELLO 2` work; `HELLO 3` replies `NOPROTO` (RESP3 not implemented). |
-| `CONFIG SET` | `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lazyfree-lazy-user-del` take effect; everything else is accepted and ignored. `CONFIG GET` knows those plus a handful of static parameters. |
+| RESP3 | `HELLO 3` works (stage 11); no `CLIENT TRACKING`, no attributes; `HELLO` reports `server` as `rudis`. |
+| `CONFIG SET` | `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lazyfree-lazy-user-del`, `timeout` and the encoding limits (`hash-max-listpack-entries`/`-value`, `set-max-intset-entries`, `set-max-listpack-*`, `zset-max-listpack-*`, `list-max-listpack-size`, with their `ziplist` aliases) take effect; everything else is accepted and ignored. `CONFIG GET` knows those plus a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
 | `INFO` | Minimal `# Server`, `# Memory`, `# Persistence`, `# Stats` and `# Keyspace` (current db only) sections; the section argument is ignored. |
 
@@ -72,8 +73,7 @@ Skipped via `tcl-skips.txt`: everything blocking (`BLPOP`/`BRPOP`/`BLMOVE`/`BRPO
 `DUMP`/`RESTORE` ("... of various encodings"); `COPY` for set/zset/stream and `MGET against non-string
 key` (need set/zset/stream commands). `DEBUG`-tagged encoding tests are ignored by tag.
 
-Deviations: `HSCAN` returns the whole hash with cursor 0 in one call (COUNT is validated, then ignored; MATCH and
-NOVALUES work); `HGETALL` order is the `HashMap` order; `LREM`/`LINSERT`/`LSET` are O(n) on `VecDeque`;
+Deviations: `HSCAN` returned the whole hash with cursor 0 in one call (cursor-based for big hashes since stage 11); `HGETALL` order is the `HashMap` order; `LREM`/`LINSERT`/`LSET` are O(n) on `VecDeque`;
 `unit/scan` still aborts at its first `SADD` (needs sets). `LMPOP` has no static key range in the command table
 (movable keys).
 
@@ -85,9 +85,8 @@ i64 and there are at most 512, converted one way to a HashSet otherwise. Impleme
 `SINTERCARD`, `SUNION`, `SDIFF`, the three `*STORE` variants and `SSCAN`. `unit/type/set` passes, and
 `unit/scan` now runs to the end (previously blocked on `SADD`); string/incr/keyspace/expire/list/hash still pass.
 Skipped: `SMOVE only notify dstset ...` (needs keyspace notifications, not implemented); the `DEBUG RELOAD`/long-chain
-tests are ignored by tag. Deviations: `SSCAN` returns the whole set at cursor 0 in one call (COUNT validated,
-then ignored); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
-(IntSets come out sorted); there is no `OBJECT ENCODING` (encoding assertions run with `--ignore-encoding`);
+tests are ignored by tag. Deviations: `SSCAN` returned the whole set at cursor 0 in one call (cursor-based for big sets since stage 11); multi-key commands clone the source sets; `SMEMBERS`/`SUNION` order is HashSet order
+(IntSets come out sorted); there was no `OBJECT ENCODING` until stage 11 (encoding assertions ran with `--ignore-encoding`);
 the Hash form has no listpack stage.
 
 ## Stage 5: sorted sets
@@ -98,7 +97,7 @@ and their blocking tests (blocking commands arrived in stage 8, which removed th
 Implemented: ZADD (NX XX GT LT CH INCR), ZINCRBY, ZREM, ZCARD, ZSCORE, ZMSCORE, ZRANK/ZREVRANK (WITHSCORE), ZCOUNT,
 ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX,
 ZREVRANGEBYLEX, ZRANGESTORE, ZLEXCOUNT, ZREMRANGEBY{RANK,SCORE,LEX}, ZPOPMIN/ZPOPMAX, ZMPOP, ZUNION/ZINTER/ZDIFF(+STORE),
-ZINTERCARD, ZRANDMEMBER, ZSCAN (always the whole set, cursor 0). Deviations: lex ranges are an O(n) scan, not a
+ZINTERCARD, ZRANDMEMBER, ZSCAN (the whole set at cursor 0; cursor-based for big sets since stage 11). Deviations: lex ranges are an O(n) scan, not a
 skiplist descent; scores print as the shortest round-trip decimal (like Redis 7.2 `fpconv`), exponent form outside
 1e-6..1e21 (not checked against Redis for extreme values).
 
@@ -366,3 +365,62 @@ Redis master and vice versa. The command names are the familiar ones.
   `master_link_status`, `master_last_io_seconds_ago`, `master_sync_in_progress`, `slave_repl_offset`,
   `master_link_down_since_seconds`. No heartbeat from the master: a silent master is only noticed when the TCP
   connection breaks.
+
+## Stage 11: RESP3, OBJECT / DEBUG, idle timeout, collection scans
+
+**The Tcl suites were not run for these additions** (no `tclsh` in the build environment). The run command at the
+top still uses `--ignore-encoding --ignore-digest` and the tags `-needs:debug -resp3`, and `tcl-skips.txt` still
+skips `/RESP3`: that is the configuration that was verified. With `OBJECT ENCODING`, `DEBUG DIGEST`/`DIGEST-VALUE`,
+`DEBUG RELOAD` and `HELLO 3` in place those flags should no longer be needed, but that is unverified. The behaviour
+is covered by `crates/server/tests/stage11_minor.rs` (exact RESP3 bytes, pub/sub pushes, blocking replies, AOF and
+replica unaffected by a RESP3 client, encodings, reload, digests, timeouts, cursor scans) and unit tests in
+`net/resp3.rs`, `encoding.rs`, `cmd/debug.rs`, `cmd/collscan.rs`.
+
+- **RESP3.** `HELLO [protover [AUTH username password] [SETNAME clientname]]`; `HELLO 3` switches the connection,
+  `HELLO 2` and `RESET` switch back; the `HELLO` reply is a map in RESP3 (`proto`, `id` = client id, `role`).
+  `AUTH` accepts only the `default` user, with any password (Redis without `requirepass`), otherwise `WRONGPASS`.
+  Handlers keep writing RESP2; a RESP3 connection converts each reply by the shape of its command
+  (`net/resp3.rs`): every null is `_`; maps for `HGETALL`, `CONFIG GET`, `HELLO`, `COMMAND DOCS`; sets for
+  `SMEMBERS`, `SINTER`, `SUNION`, `SDIFF`, `SPOP` with a count; doubles for `ZSCORE`, `ZINCRBY`, `ZADD INCR`,
+  `ZMSCORE`, the score of `ZRANK ... WITHSCORE`, `ZPOPMIN`/`ZPOPMAX`, `BZPOPMIN`/`BZPOPMAX`, `ZMPOP`/`BZMPOP`;
+  `[member, score]` pairs for `WITHSCORES` (`ZRANGE` family, `ZUNION`/`ZINTER`/`ZDIFF`, `ZRANDMEMBER`) and
+  `ZPOPMIN`/`ZPOPMAX` with a count, `[field, value]` pairs for `HRANDFIELD ... WITHVALUES`; `INFO` is a verbatim
+  string; `EXEC` converts each queued reply; subscribe/unsubscribe replies and pub/sub messages are pushes (`>`).
+  `DEBUG PROTOCOL <type>` produces booleans, big numbers and verbatim strings. RESP2 output is byte-for-byte
+  unchanged, and neither the AOF nor the replication stream sees a client's protocol (they are produced in
+  the shards, the conversion happens in the connection task). In RESP3 a subscribed client may run any command
+  (Redis 7 behaviour) and `PING` replies `+PONG`. Differences: no `CLIENT TRACKING`/invalidation pushes, no
+  attributes (`DEBUG PROTOCOL attrib` replies only the string), `HELLO` says `server: rudis`; pipelined commands of
+  a RESP3 client are not grouped per shard (each runs on its own), and its replies are parsed once more.
+- **`OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP`.** rudis has one representation per type (plus the set's
+  intset), so the names are derived (`encoding.rs`): strings `int` / `embstr` (up to 44 bytes) / `raw` (also any
+  string modified in place by `APPEND`/`SETRANGE`); lists `listpack` while their estimated listpack size fits
+  `list-max-listpack-size`, else `quicklist` (by the current size, as Redis 7.2 also converts back); sets `intset`
+  (the real `IntSet`), `listpack` (within `set-max-listpack-entries`/`-value`) or `hashtable`; hashes `listpack` /
+  `hashtable`; sorted sets `listpack` / `skiplist`. The conversion to the big encoding is one-way, like in Redis:
+  it is remembered in `Entry::converted` (checked when a command opens the key for writing and when the encoding
+  is reported) and reset when the value is replaced. The limits follow `CONFIG SET` (`set-max-intset-entries`
+  also drives the real intset conversion). `IDLETIME` comes from the stage 7 LRU clock (1 s resolution) and is
+  not reset by `OBJECT` itself; `REFCOUNT` is always 1; `FREQ` replies the Redis "no LFU policy" error. A missing
+  key replies null.
+- **`DEBUG`.** `RELOAD [opts]` re-creates every value from its snapshot encoding in memory (no file is written or
+  read; encodings start over, sets of integers become intsets again; TTLs and LRU clocks are kept). `DIGEST` is
+  an order-independent 160-bit xxh3 digest of all databases (key, database, value, TTL; 40 zeros when empty) and
+  `DIGEST-VALUE key...` the digest of each value: equal exactly when the data is equal, but not the numbers Redis
+  prints. `OBJECT key` prints the Redis line (`encoding`, `serializedlength` = snapshot record size, `lru`,
+  `lru_seconds_idle`, `ql_*` fields for lists). `SLEEP` blocks the thread (with `--threads N` > 1 only the
+  connection's thread), `SET-ACTIVE-EXPIRE 0|1` turns the active expiry cycle off/on, `PROTOCOL <type>` as above.
+  `JMAP`, `QUICKLIST-PACKED-THRESHOLD`, `CHANGE-REPL-ID`, `LOG`, `SET-SKIP-CHECKSUM-VALIDATION`, `DICT-RESIZING`,
+  `PAUSE-CRON`, `REPLYBUFFER`, `SET-DISABLE-DENY-SCRIPTS`, `STRINGMATCH-LEN` reply OK and do nothing; `LISTPACK` and
+  `QUICKLIST` reply their Redis status text. Everything else (`HTSTATS`, `LOADAOF`, `POPULATE`, ...) is an unknown
+  subcommand. With several shards `DIGEST` and `RELOAD` run on every shard.
+- **Idle timeout.** `timeout` (seconds, 0 = off; `--timeout` or `CONFIG SET`, which also re-arms connections that
+  are already idle) closes a client after that long without reading a request or being sent a reply. Like Redis,
+  subscribers, clients blocked in a blocking command and replication links (both directions) are exempt.
+  Clients are closed at the deadline (Redis checks in its client cron, so up to ~1 s later).
+- **`SSCAN`/`HSCAN`/`ZSCAN`.** A collection in a compact encoding (listpack / intset by the rules above) is returned
+  whole with cursor 0, as Redis does. A bigger one is walked by cursor (`cmd/collscan.rs`): elements in the order
+  of a fixed 64-bit hash, the cursor being the next hash value, about COUNT elements per call. The order does not
+  depend on the table layout, so an element present for the whole walk is returned exactly once (Redis: at least
+  once). Each call hashes the whole collection (O(N), Redis O(COUNT)), so a page holds at least 1/256 of the
+  collection to keep a full walk to ~256 passes. MATCH filters after the page is chosen (pages may be empty).

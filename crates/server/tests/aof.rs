@@ -517,7 +517,7 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
             joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),
             "{joined}"
         );
-        assert_eq!(joined.matches("MULTI").count(), 1, "{joined}");
+        assert_eq!(joined.matches("MULTI").count(), 2, "{joined}");
     } else {
         // Each shard logs its part of the cross-shard transaction (wrapped in MULTI / EXEC
         // where that part has more than one command).

@@ -20,6 +20,7 @@ use resp::RespWrite;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 use xxhash_rust::xxh3::xxh3_64;
@@ -36,6 +37,8 @@ pub fn shard_of(key: &[u8], n: usize) -> usize {
 const REHASH_BUDGET: Duration = Duration::from_millis(1);
 /// Entries visited per `Db::snapshot_step` call (the time budget is checked in between).
 const SNAPSHOT_STEP: usize = 128;
+/// Serialized records a shard may hold beyond the writer's queue before it waits for the writer.
+const SNAPSHOT_HIGH_WATER: usize = 8 * 1024 * 1024;
 /// Max time per cron tick spent on active expiry (25% of the 100 ms period).
 const EXPIRE_BUDGET: Duration = Duration::from_millis(25);
 /// Output limit for messages pushed to a subscriber (Redis `client-output-buffer-limit pubsub`
@@ -59,11 +62,29 @@ impl PushTx {
     }
 }
 
+/// What the shard loop does about a running snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapState {
+    Idle,
+    /// Walk the next portion as soon as other work allows.
+    Running,
+    /// The writer is behind: wait a little before the next portion.
+    Waiting,
+}
+
+enum Pump {
+    Sent,
+    Full,
+    Gone,
+}
+
 /// This shard's part of a running background snapshot.
 struct ShardSnap {
     /// Blocks of records to the writer thread (bounded).
     tx: std::sync::mpsc::SyncSender<Chunk>,
     started: Instant,
+    /// The last portion stopped because the writer's queue was full.
+    waiting: bool,
     /// Test builds only: a full copy of the live data at the cut, to compare the file with.
     #[cfg(test)]
     copy: Vec<Vec<(Bytes, Value, Option<u64>)>>,
@@ -264,6 +285,7 @@ impl Shard {
         self.snap = Some(ShardSnap {
             tx,
             started: Instant::now(),
+            waiting: false,
             #[cfg(test)]
             copy: self
                 .dbs
@@ -282,12 +304,22 @@ impl Shard {
         self.pending_snap = Some(t);
     }
 
+    pub fn snapshot_state(&self) -> SnapState {
+        match &self.snap {
+            None => SnapState::Idle,
+            Some(s) if s.waiting => SnapState::Waiting,
+            Some(_) => SnapState::Running,
+        }
+    }
+
+    #[cfg(test)]
     pub fn snapshot_active(&self) -> bool {
         self.snap.is_some()
     }
 
     /// One portion of the snapshot walk, about `budget` long (run by the shard loop between
-    /// batches of client commands). Finishes the snapshot when the walk is complete. Returns
+    /// batches of client commands). Finishes the snapshot when the walk is complete. The walk
+    /// stops early, without blocking, when the writer is behind (`SnapState::Waiting`). Returns
     /// whether a snapshot is still running.
     pub fn snapshot_step(&mut self, budget: Duration) -> bool {
         if self.snap.is_none() {
@@ -295,29 +327,46 @@ impl Shard {
         }
         let start = Instant::now();
         let mut i = 0;
-        while i < self.dbs.len() {
-            if self.dbs[i].snapshot_step(self.snap_step) {
-                i += 1;
-                continue;
+        loop {
+            match self.pump_snapshot(false) {
+                Pump::Gone => return false,
+                Pump::Full => return self.set_waiting(true),
+                Pump::Sent => {}
             }
-            if !self.pump_snapshot(false) {
-                return false;
+            while i < self.dbs.len() && self.dbs[i].snapshot_step(self.snap_step) {
+                i += 1;
+            }
+            if i == self.dbs.len() {
+                break;
             }
             if start.elapsed() >= budget {
-                return true;
+                return self.set_waiting(false);
             }
         }
-        if !self.pump_snapshot(true) {
-            return false;
+        // The walk is complete: nothing new can be added. Hand over the rest, then finish.
+        match self.pump_snapshot(true) {
+            Pump::Gone => return false,
+            Pump::Full => return self.set_waiting(true),
+            Pump::Sent => {}
         }
         let records: u64 = self
             .dbs
             .iter_mut()
-            .filter_map(|d| d.end_snapshot())
-            .map(|s| s.records)
+            .filter_map(|d| d.snapshot().map(|s| s.records))
             .sum();
+        let s = self.snap.as_ref().expect("checked");
+        match s.tx.try_send(Chunk::Finish { records }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return self.set_waiting(true),
+            Err(TrySendError::Disconnected(_)) => {
+                self.abort_snapshot();
+                return false;
+            }
+        }
         let s = self.snap.take().expect("checked");
-        let _ = s.tx.send(Chunk::Finish { records });
+        for db in &mut self.dbs {
+            db.end_snapshot();
+        }
         eprintln!(
             "rudis: shard {} snapshot walk done: {records} keys in {:.1} ms",
             self.id,
@@ -326,30 +375,59 @@ impl Shard {
         false
     }
 
-    /// Hand the serialized records to the writer: blocks of at least `job::CHUNK` bytes, or
-    /// everything with `all`. Blocks when the writer is `job::QUEUE` blocks behind (a slow disk
-    /// slows the shard down instead of growing a buffer without limit). False if the snapshot
-    /// is gone (the writer failed; the snapshot is abandoned).
-    fn pump_snapshot(&mut self, all: bool) -> bool {
+    fn set_waiting(&mut self, waiting: bool) -> bool {
+        if let Some(s) = &mut self.snap {
+            s.waiting = waiting;
+        }
+        true
+    }
+
+    /// Hand serialized records to the writer: blocks of at least `job::CHUNK` bytes, or
+    /// everything with `all`, without waiting while the writer's queue is full (`Pump::Full`:
+    /// the rest stays buffered). Only when the records buffered here pass `SNAPSHOT_HIGH_WATER`
+    /// (writes during the snapshot save old values faster than the disk takes them) does it
+    /// wait: the shard slows down rather than buffering without limit.
+    fn pump_snapshot(&mut self, all: bool) -> Pump {
         let Some(snap) = &self.snap else {
-            return true;
+            return Pump::Sent;
         };
-        let mut ok = true;
+        let mut buffered: usize = self
+            .dbs
+            .iter_mut()
+            .filter_map(|d| d.snapshot().map(|s| s.buf.len()))
+            .sum();
+        let mut res = Pump::Sent;
         for db in &mut self.dbs {
             let Some(s) = db.snapshot() else { continue };
-            if s.buf.len() >= job::CHUNK || (all && !s.buf.is_empty()) {
-                let b = std::mem::take(&mut s.buf);
-                if snap.tx.send(Chunk::Data(b)).is_err() {
-                    ok = false;
-                    break;
-                }
+            if s.buf.len() < job::CHUNK && !(all && !s.buf.is_empty()) {
+                continue;
             }
+            let b = std::mem::take(&mut s.buf);
+            let n = b.len();
+            let sent = if buffered > SNAPSHOT_HIGH_WATER {
+                snap.tx.send(Chunk::Data(b)).is_ok()
+            } else {
+                match snap.tx.try_send(Chunk::Data(b)) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(Chunk::Data(b))) => {
+                        s.buf = b;
+                        res = Pump::Full;
+                        break;
+                    }
+                    Err(_) => false,
+                }
+            };
+            if !sent {
+                res = Pump::Gone;
+                break;
+            }
+            buffered -= n;
         }
-        if !ok {
+        if matches!(res, Pump::Gone) {
             eprintln!("rudis: shard {}: snapshot writer failed", self.id);
             self.abort_snapshot();
         }
-        ok
+        res
     }
 
     /// Drop the running snapshot (its writer sees the channel close and fails the job).

@@ -342,7 +342,10 @@ impl Db {
                 bg::submit_global(Task::Drop(Box::new(d)));
             }
         }
-        let mut marks: Vec<Bytes> = Vec::new();
+        // Keys to stamp once the scan borrow ends, copied into one buffer: cloning the `Bytes`
+        // would turn each key into a shared one (a permanent extra allocation per key).
+        let mut marks: Vec<u8> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
         while seen < max && s.detached.is_empty() {
             if s.started && s.cursor == 0 {
                 s.done = true;
@@ -353,7 +356,8 @@ impl Db {
                 seen += 1;
                 if e.version <= s.cut {
                     s.emit(k, e);
-                    marks.push(k.clone());
+                    marks.extend_from_slice(k);
+                    ends.push(marks.len());
                 }
             });
         }
@@ -361,8 +365,11 @@ impl Db {
             s.done = true;
         }
         let v = self.version;
-        for k in marks {
-            if let Some(e) = self.dict.get_mut(&k) {
+        let mut start = 0;
+        for end in ends {
+            let k = &marks[start..end];
+            start = end;
+            if let Some(e) = self.dict.get_mut(k) {
                 e.version = v;
             }
         }

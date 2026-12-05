@@ -35,6 +35,10 @@ struct Args {
     /// `probe`: command started on a second connection at `job_at` seconds.
     job: String,
     job_at: f64,
+    /// `probe`: right after the job starts, time `SADD <touch> x` (first write to a big value).
+    touch: Option<String>,
+    /// `fill`: also build a set of this many members under the key `bigset`.
+    bigset: u64,
 }
 
 fn parse_args() -> Args {
@@ -50,6 +54,8 @@ fn parse_args() -> Args {
         shards: 1,
         job: "BGSAVE".into(),
         job_at: 2.0,
+        touch: None,
+        bigset: 0,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut it = argv.iter();
@@ -67,6 +73,8 @@ fn parse_args() -> Args {
             "--shards" => a.shards = v.parse().expect("shards"),
             "--job" => a.job = v.clone(),
             "--job-at" => a.job_at = v.parse().expect("job-at"),
+            "--touch" => a.touch = Some(v.clone()),
+            "--bigset" => a.bigset = v.parse().expect("bigset"),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -287,6 +295,18 @@ fn fill(a: &Args) {
         }
         i = end;
     }
+    let mut i = 0u64;
+    while i < a.bigset {
+        req.clear();
+        let end = (i + 1000).min(a.bigset);
+        let members: Vec<String> = (i..end).map(|m| format!("member:{m}")).collect();
+        let mut args: Vec<&[u8]> = vec![b"SADD", b"bigset"];
+        args.extend(members.iter().map(|m| m.as_bytes()));
+        encode(&mut req, &args);
+        w.write_all(&req).unwrap();
+        read_reply(&mut r, &mut line).unwrap();
+        i = end;
+    }
     println!(
         "filled {} keys in {:.1} s",
         a.keys,
@@ -356,6 +376,16 @@ fn probe(a: &Args) {
             a.job,
             (t0.elapsed() - job_start).as_secs_f64() * 1e3
         );
+        if let Some(k) = &a.touch {
+            for m in ["probe-member-1", "probe-member-2"] {
+                let s = Instant::now();
+                let res = call(&mut w, &mut r, &[b"SADD", k.as_bytes(), m.as_bytes()]);
+                println!(
+                    "SADD {k} {m} during the job: {res} in {:.3} ms",
+                    s.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
         loop {
             let info = call(&mut w, &mut r, &[b"INFO"]);
             peak = peak.max(info_field(&info, "used_memory").unwrap_or(0));

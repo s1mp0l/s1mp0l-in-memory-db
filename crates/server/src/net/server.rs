@@ -3,7 +3,7 @@
 //! through `ShardHandle` messages: a closure to run on the target shard and a oneshot reply.
 
 use super::conn;
-use crate::shard::Shard;
+use crate::shard::{Shard, SnapState};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
@@ -21,6 +21,8 @@ const CRON_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_BATCH: usize = 256;
 /// Time given to one portion of a running snapshot walk between batches of client commands.
 const SNAPSHOT_SLICE: Duration = Duration::from_micros(500);
+/// Pause of the walk while the snapshot writer's queue is full.
+const SNAPSHOT_BACKOFF: Duration = Duration::from_millis(1);
 
 /// Work for a shard, run on its thread. The closure sends its own reply (see `submit`).
 pub type ShardFn = Box<dyn FnOnce(&mut Shard) + Send>;
@@ -395,7 +397,7 @@ async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
     loop {
         let (deadline, now, snapshot) = {
             let s = router.local.borrow();
-            (s.next_block_deadline(), s.now_ms(), s.snapshot_active())
+            (s.next_block_deadline(), s.now_ms(), s.snapshot_state())
         };
         tokio::select! {
             job = rx.recv() => {
@@ -424,10 +426,20 @@ async fn shard_loop(router: &Router, mut rx: mpsc::UnboundedReceiver<ShardFn>) {
             }
             _ = router.wake_loop.notified() => {}
             // A running snapshot: one portion of the walk, then let the connection tasks of
-            // this thread (fast-path commands) and queued jobs run before the next one.
-            _ = tokio::task::yield_now(), if snapshot => {
+            // this thread (fast-path commands) and queued jobs run before the next one; wait a
+            // little when the writer is behind.
+            _ = snapshot_turn(snapshot), if snapshot != SnapState::Idle => {
                 router.local.borrow_mut().snapshot_step(SNAPSHOT_SLICE);
             }
         }
+    }
+}
+
+/// When the next portion of a running snapshot may run: after the other ready tasks of this
+/// thread, or after a short sleep when the writer's queue is full.
+async fn snapshot_turn(state: SnapState) {
+    match state {
+        SnapState::Waiting => tokio::time::sleep(SNAPSHOT_BACKOFF).await,
+        _ => tokio::task::yield_now().await,
     }
 }

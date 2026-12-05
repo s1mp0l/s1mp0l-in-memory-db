@@ -34,7 +34,7 @@ Ignored by tags: tests needing `DEBUG`.
 | `HELLO` | `HELLO`/`HELLO 2` work; `HELLO 3` replies `NOPROTO` (RESP3 not implemented). |
 | `CONFIG SET` | `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `lazyfree-lazy-user-del` take effect; everything else is accepted and ignored. `CONFIG GET` knows those plus a handful of static parameters. |
 | `COMMAND` | Returns an empty array; `COMMAND COUNT` returns the table size. |
-| `INFO` | Minimal `# Server`, `# Memory`, `# Stats` and `# Keyspace` (current db only) sections; the section argument is ignored. |
+| `INFO` | Minimal `# Server`, `# Memory`, `# Persistence`, `# Stats` and `# Keyspace` (current db only) sections; the section argument is ignored. |
 
 ## Stage 3: Dict, SCAN
 
@@ -233,6 +233,32 @@ every command runs on the one shard exactly as in stage 8. With N > 1:
 - **AOF**: one file per shard, `appendonly.aof` with N = 1, `appendonly.aof.<i>-of-<N>` otherwise; startup
   refuses files written with another N (no resharding). `SAVE` writes one snapshot file assembled from
   per-shard parts (each shard serialized at its own instant); loading routes records by key, so a snapshot
-  loads with any N. `BGREWRITEAOF` rewrites every shard's file (synchronously on each shard) before replying.
+  loads with any N. (`BGREWRITEAOF` and the AOF file layout changed in stage 10, see below.)
 - `INFO` has `threads:` and `shard_queue_lengths:` (jobs waiting in each shard's unbounded channel).
 - Client ids are a process-wide counter (no longer slab indices).
+
+## Stage 10: snapshot without fork
+
+- **`BGSAVE [SCHEDULE]`** runs in the background on every shard (no fork: entry versions plus a pre-write hook,
+  see `docs/PLAN.md`); `SCHEDULE` is accepted and behaves like plain `BGSAVE`. With several shards the cut is
+  taken on all shards at once under the global barrier, so the file set is one point in time. Inside a
+  cross-shard `MULTI`/`EXEC` each shard starts right after the transaction instead (no common instant).
+  `LASTSAVE` and `INFO persistence` (`rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`,
+  `rdb_last_bgsave_time_sec`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`,
+  `aof_last_rewrite_time_sec`; `loading` and `aof_rewrite_scheduled` are always 0) work as in Redis.
+- **Snapshot files**: `BGSAVE` writes one part per shard (`<dbfilename>.<gen>.<i>.part`, the stage 6 format)
+  and then atomically replaces `<dbfilename>` with a text manifest naming the parts. `SAVE` is still
+  synchronous and writes a single file in the stage 6 format; startup loads either form, with any `--threads`.
+  Not RDB-compatible (as before).
+- **AOF layout** (like Redis 7 multi-part AOF, but per shard and in the dump directory, no `appenddirname`):
+  `appendonly.aof.manifest` lists per shard an optional base (`appendonly.aof.<seq>.<i>.base`, snapshot format,
+  i.e. an RDB-preamble-like binary base) and the incr files (`appendonly.aof.<seq>.<i>.incr`, RESP). Loading =
+  base, then each incr file in order. Stage 6 files (`appendonly.aof`, `appendonly.aof.<i>-of-<N>`) are adopted
+  into a manifest at the first start. Files not named by the manifest are deleted at startup.
+- **`BGREWRITEAOF`** replies at once and runs in the background; with `appendonly no` it is ignored (Redis would
+  write an AOF anyway). Redis queues `BGREWRITEAOF` during `BGSAVE` (and vice versa); rudis refuses with an
+  `ERR ... in progress` error. `SAVE` during `BGSAVE` is refused as in Redis. With one shard (and inside a
+  transaction) `BGREWRITEAOF` creates the new incr file and writes the manifest on the shard thread (a few
+  fsyncs); with several shards that happens on a blocking-pool thread.
+- **Big values**: the pre-write hook serializes a not-yet-saved value synchronously before the first write to it
+  during a snapshot, so the first write to a huge collection pays for serializing it (see `BENCH.md`).

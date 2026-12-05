@@ -7,7 +7,6 @@ use super::hash::rand_u64;
 use super::string::parse_float;
 use super::{Ctx, ERR_NOT_FLOAT, ERR_NOT_INT, ERR_SYNTAX, ERR_WRONGTYPE, parse_i64};
 use crate::db::{BlockKind, Db, Value};
-use crate::glob::glob_match;
 use bytes::{Bytes, BytesMut};
 use ds::{ScoreBound, ZSet};
 use resp::RespWrite;
@@ -1097,60 +1096,9 @@ pub fn zrandmember(ctx: &mut Ctx, argv: &[Bytes]) {
     put_pairs(ctx.out, &picked, withscores);
 }
 
-/// ZSCAN key cursor [MATCH pattern] [COUNT count] [NOSCORES]
-///
-/// Every call returns the whole (filtered) set with cursor 0, which the SCAN contract allows.
+/// ZSCAN key cursor [MATCH pattern] [COUNT count] [NOSCORES] (`collscan.rs`).
 pub fn zscan(ctx: &mut Ctx, argv: &[Bytes]) {
-    if std::str::from_utf8(&argv[2])
-        .ok()
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_none()
-    {
-        return ctx.out.error("ERR invalid cursor");
-    }
-    let mut pat: Option<&[u8]> = None;
-    let mut noscores = false;
-    let mut i = 3;
-    while i < argv.len() {
-        let a = &argv[i];
-        let has_arg = i + 1 < argv.len();
-        if a.eq_ignore_ascii_case(b"COUNT") && has_arg {
-            match parse_i64(&argv[i + 1]) {
-                None => return ctx.out.error(ERR_NOT_INT),
-                Some(n) if n < 1 => return ctx.out.error(ERR_SYNTAX),
-                Some(_) => {}
-            }
-            i += 1;
-        } else if a.eq_ignore_ascii_case(b"MATCH") && has_arg {
-            pat = Some(&argv[i + 1][..]).filter(|p| *p != b"*");
-            i += 1;
-        } else if a.eq_ignore_ascii_case(b"NOSCORES") {
-            noscores = true;
-        } else {
-            return ctx.out.error(ERR_SYNTAX);
-        }
-        i += 1;
-    }
-    let z = match get_z(ctx.db, &argv[1]) {
-        Err(()) => return ctx.out.error(ERR_WRONGTYPE),
-        Ok(z) => z,
-    };
-    let items: Vec<(&Bytes, f64)> = z
-        .into_iter()
-        .flat_map(|z| z.iter())
-        .filter(|(m, _)| pat.is_none_or(|p| glob_match(p, m)))
-        .collect();
-    ctx.out.array_len(2);
-    ctx.out.bulk(b"0");
-    ctx.out
-        .array_len(items.len() * if noscores { 1 } else { 2 });
-    for (m, s) in items {
-        ctx.out.bulk(m);
-        if !noscores {
-            put_score(ctx.out, s);
-        }
-    }
+    super::collscan::xscan(ctx, argv, super::collscan::Kind::ZSet);
 }
 
 #[cfg(test)]

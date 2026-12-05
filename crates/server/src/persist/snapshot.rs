@@ -496,6 +496,7 @@ pub fn deserialize_entry(r: &mut impl Read) -> io::Result<Option<Record>> {
             value,
             expire_at,
             lru: 0,
+            converted: false,
             version: 0,
         },
     )))

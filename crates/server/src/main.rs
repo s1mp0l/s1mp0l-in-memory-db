@@ -2,6 +2,7 @@ mod clock;
 mod cmd;
 mod config;
 mod db;
+mod encoding;
 mod evict;
 mod glob;
 mod mem;

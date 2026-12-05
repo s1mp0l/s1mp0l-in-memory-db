@@ -163,7 +163,8 @@ impl Router {
     /// keys, all on one shard, that does not block, is not server-wide and does not change the
     /// client state, sent outside MULTI and subscribe mode.
     fn group_target(&self, client: &ClientState, argv: &[Bytes]) -> Option<usize> {
-        if client.multi.is_some() || client.in_pubsub() {
+        // A RESP3 reply is converted per command (`conn.rs`): no groups.
+        if client.multi.is_some() || client.in_pubsub() || client.resp3 {
             return None;
         }
         let spec = cmd::table().lookup(argv.first()?)?;
@@ -275,7 +276,9 @@ impl Router {
         let in_tx = self.in_tx(client);
         if !in_tx {
             let queueing = client.multi.is_some() && !spec.flags.contains(CmdFlags::NO_QUEUE);
-            if queueing || (client.in_pubsub() && !spec.flags.contains(CmdFlags::PUBSUB)) {
+            if queueing
+                || (client.in_pubsub() && !client.resp3 && !spec.flags.contains(CmdFlags::PUBSUB))
+            {
                 return self.exec_on(self.id, client, argv, out).await;
             }
         }
@@ -297,6 +300,9 @@ impl Router {
                 }
             }
             name if GLOBAL.contains(&name) => return self.global(name, client, argv, out).await,
+            "debug" if argv.len() >= 2 && cmd::debug::is_global(&argv[1]) => {
+                return self.debug_global(argv, out).await;
+            }
             _ => {}
         }
         let idx = spec.key_indices(&argv);
@@ -1077,6 +1083,42 @@ impl Router {
             }
             "pubsub" => return self.pubsub(client, argv, out).await,
             _ => unreachable!("not a global command: {name}"),
+        };
+        match done {
+            Some(()) => Step::Done,
+            None => Step::Closed,
+        }
+    }
+
+    /// `DEBUG DIGEST` (XOR of the shards' digests) and `DEBUG RELOAD` (every shard reloads its
+    /// values) with several shards.
+    async fn debug_global(&self, argv: Vec<Bytes>, out: &mut BytesMut) -> Step {
+        let done = if argv[1].eq_ignore_ascii_case(b"DIGEST") {
+            if argv.len() != 2 {
+                return self.exec_on(self.id, &mut ClientState::default(), argv, out).await;
+            }
+            self.all(|s| cmd::debug::digest_dbs(s.dbs.iter()))
+                .await
+                .map(|v| {
+                    let mut acc = [0u8; 20];
+                    v.iter().for_each(|d| cmd::debug::xor_into(&mut acc, d));
+                    out.bulk(cmd::debug::hex(&acc).as_bytes());
+                })
+        } else {
+            self.all(|s| {
+                s.dbs
+                    .iter_mut()
+                    .try_for_each(|d| d.reload_values())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map(|v| match v.into_iter().find_map(Result::err) {
+                None => out.simple("OK"),
+                Some(e) => out.error(&format!(
+                    "ERR Error trying to load the RDB dump: {}",
+                    e.replace(['\r', '\n'], " ")
+                )),
+            })
         };
         match done {
             Some(()) => Step::Done,

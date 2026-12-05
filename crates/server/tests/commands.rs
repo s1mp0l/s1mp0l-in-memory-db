@@ -155,7 +155,7 @@ fn dispatch_errors() {
         c.cmd(&["foo", "bar", "baz"]),
         err("ERR unknown command 'foo', with args beginning with: 'bar' 'baz' ")
     );
-    assert!(matches!(c.cmd(&["hello", "3"]), R::Err(e) if e.starts_with("NOPROTO")));
+    assert!(matches!(c.cmd(&["hello", "4"]), R::Err(e) if e.starts_with("NOPROTO")));
 }
 
 #[test]

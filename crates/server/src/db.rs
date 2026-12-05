@@ -141,6 +141,9 @@ pub struct Entry {
     pub expire_at: Option<u64>,
     /// LRU clock (`Db::lru_clock`) at the last access.
     pub lru: u32,
+    /// Stage 11: the value went through a one-way encoding conversion (`encoding.rs`): a
+    /// collection outgrew Redis' compact encoding, or a string was modified in place.
+    pub converted: bool,
     /// Snapshot epoch of the last change seen by a running snapshot (stage 10): an entry with
     /// `version <= cut` has not been written to the running snapshot yet.
     pub version: u64,
@@ -477,7 +480,34 @@ impl Db {
             self.live(key)?;
             self.before_write(key);
         }
-        self.live(key).map(|e| &mut e.value)
+        let e = self.live(key)?;
+        if !e.converted {
+            e.converted = crate::encoding::converts(&e.value);
+        }
+        Some(&mut e.value)
+    }
+
+    /// The live entry, stamping the LRU clock only if `touch` (not for `OBJECT`, `DEBUG OBJECT`);
+    /// updates the one-way encoding flag (`encoding.rs`) for the value as it is now.
+    pub fn lookup_entry(&mut self, key: &[u8], touch: bool) -> Option<&Entry> {
+        let clock = self.lru_clock;
+        if !self.expires.is_empty() {
+            let expired = self.dict.peek(key).is_some_and(|e| self.is_expired(e));
+            if expired {
+                if self.expiry == Expiry::Normal {
+                    self.expire_remove(key);
+                }
+                return None;
+            }
+        }
+        let e = self.dict.get_mut(key)?;
+        if touch {
+            e.lru = clock;
+        }
+        if !e.converted && !matches!(e.value, Value::Str(_)) {
+            e.converted = crate::encoding::converts(&e.value);
+        }
+        Some(e)
     }
 
     // ---- change notification: WATCH and blocked clients ----
@@ -694,6 +724,7 @@ impl Db {
         if let Some(e) = self.dict.get_mut(key) {
             e.value = value;
             e.lru = lru;
+            e.converted = false;
         } else {
             self.dict.insert(
                 Bytes::copy_from_slice(key),
@@ -701,6 +732,7 @@ impl Db {
                     value,
                     expire_at: None,
                     lru,
+                    converted: false,
                     version: self.version,
                 },
             );
@@ -713,6 +745,7 @@ impl Db {
         self.before_write(key);
         if let Some(e) = self.dict.get_mut(key) {
             e.value = value;
+            e.converted = false;
         } else {
             self.set(key, value);
         }
@@ -873,6 +906,29 @@ impl Db {
     #[cfg(test)]
     pub fn all_entries(&self) -> impl Iterator<Item = (&Bytes, &Entry)> {
         self.dict.iter()
+    }
+
+    /// `DEBUG RELOAD`: re-create every value from its snapshot encoding, like a reload of the
+    /// dump would (encodings start over: sets of integers become intsets again). TTLs, LRU
+    /// clocks and expired-but-not-deleted keys are kept.
+    pub fn reload_values(&mut self) -> std::io::Result<()> {
+        use crate::persist::snapshot::{deserialize_entry, serialize_entry};
+        let keys: Vec<Bytes> = self.dict.iter().map(|(k, _)| k.clone()).collect();
+        let mut buf = Vec::new();
+        for k in keys {
+            self.before_write(&k);
+            let e = self.dict.get_mut(&k[..]).expect("listed");
+            buf.clear();
+            serialize_entry(&mut buf, 0, &k, e)?;
+            let (_, _, fresh) = deserialize_entry(&mut &buf[..])?
+                .ok_or_else(|| std::io::Error::other("empty record"))?;
+            e.value = match fresh.value {
+                Value::Set(SetRepr::Hash(s)) => Value::Set(SetRepr::from_members(s)),
+                v => v,
+            };
+            e.converted = false;
+        }
+        Ok(())
     }
 
     pub fn random_key(&mut self) -> Option<Bytes> {

@@ -1010,7 +1010,8 @@ impl Shard {
             db.rehash_for(left);
         }
         let deadline = Instant::now() + EXPIRE_BUDGET;
-        for db in &mut self.dbs {
+        // `DEBUG SET-ACTIVE-EXPIRE 0` turns the active cycle off.
+        for db in self.dbs.iter_mut().filter(|_| crate::config::active_expire()) {
             if Instant::now() >= deadline {
                 break;
             }

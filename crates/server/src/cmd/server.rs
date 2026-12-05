@@ -271,7 +271,8 @@ pub fn memory(ctx: &mut Ctx, argv: &[Bytes]) {
     }
 }
 
-const ERR_BAD_NAME: &str = "ERR Client names cannot contain spaces, newlines or special characters.";
+const ERR_BAD_NAME: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
 
 /// HELLO [protover [AUTH username password] [SETNAME clientname]]: `HELLO 3` switches the
 /// connection to RESP3 (the reply map is converted by the connection, `net/resp3.rs`). There
@@ -296,9 +297,9 @@ pub fn hello(ctx: &mut Ctx, argv: &[Bytes]) {
         let more = argv.len() - i - 1;
         if argv[i].eq_ignore_ascii_case(b"AUTH") && more >= 2 {
             if !argv[i + 1].eq_ignore_ascii_case(b"default") {
-                return ctx.out.error(
-                    "WRONGPASS invalid username-password pair or user is disabled.",
-                );
+                return ctx
+                    .out
+                    .error("WRONGPASS invalid username-password pair or user is disabled.");
             }
             i += 3;
         } else if argv[i].eq_ignore_ascii_case(b"SETNAME") && more >= 1 {

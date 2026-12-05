@@ -178,7 +178,10 @@ pub fn debug(ctx: &mut Ctx, argv: &[Bytes]) {
             });
         }
         b"PROTOCOL" if n == 3 => protocol(ctx, &argv[2]),
-        _ if DEBUG_NOOPS.iter().any(|(s, min)| *s == &sub[..] && n >= *min) => {
+        _ if DEBUG_NOOPS
+            .iter()
+            .any(|(s, min)| *s == &sub[..] && n >= *min) =>
+        {
             ctx.out.simple("OK")
         }
         _ => unknown_sub(ctx, argv, "DEBUG"),
@@ -390,31 +393,64 @@ mod tests {
         run(&mut db, &mut c, &["set", "n", "12345"]);
         run(&mut db, &mut c, &["set", "s", "hello"]);
         run(&mut db, &mut c, &["set", "r", &"x".repeat(50)]);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "n"]), "$3\r\nint\r\n");
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "s"]), "$6\r\nembstr\r\n");
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "r"]), "$3\r\nraw\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "n"]),
+            "$3\r\nint\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "s"]),
+            "$6\r\nembstr\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "r"]),
+            "$3\r\nraw\r\n"
+        );
         run(&mut db, &mut c, &["append", "n", "6"]);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "n"]), "$3\r\nraw\r\n");
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "none"]), "$-1\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "n"]),
+            "$3\r\nraw\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "none"]),
+            "$-1\r\n"
+        );
         run(&mut db, &mut c, &["sadd", "set", "1", "2"]);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$6\r\nintset\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$6\r\nintset\r\n"
+        );
         run(&mut db, &mut c, &["sadd", "set", "a"]);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$8\r\nlistpack\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$8\r\nlistpack\r\n"
+        );
         let many: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
         let mut args = vec!["sadd", "set"];
         args.extend(many.iter().map(String::as_str));
         run(&mut db, &mut c, &args);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$9\r\nhashtable\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$9\r\nhashtable\r\n"
+        );
         // One-way: shrinking keeps the big encoding, a reload starts over.
         let mut args = vec!["srem", "set"];
         args.extend(many.iter().map(String::as_str));
         run(&mut db, &mut c, &args);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$9\r\nhashtable\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$9\r\nhashtable\r\n"
+        );
         assert_eq!(run(&mut db, &mut c, &["debug", "reload"]), "+OK\r\n");
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$8\r\nlistpack\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$8\r\nlistpack\r\n"
+        );
         run(&mut db, &mut c, &["srem", "set", "a"]);
         run(&mut db, &mut c, &["debug", "reload"]);
-        assert_eq!(run(&mut db, &mut c, &["object", "encoding", "set"]), "$6\r\nintset\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["object", "encoding", "set"]),
+            "$6\r\nintset\r\n"
+        );
 
         db.set_lru_clock(100);
         run(&mut db, &mut c, &["get", "s"]);
@@ -422,7 +458,9 @@ mod tests {
         assert_eq!(run(&mut db, &mut c, &["object", "idletime", "s"]), ":7\r\n");
         assert_eq!(run(&mut db, &mut c, &["object", "refcount", "s"]), ":1\r\n");
         assert!(run(&mut db, &mut c, &["object", "freq", "s"]).starts_with("-ERR An LFU"));
-        assert!(run(&mut db, &mut c, &["object", "nope", "s"]).starts_with("-ERR unknown subcommand"));
+        assert!(
+            run(&mut db, &mut c, &["object", "nope", "s"]).starts_with("-ERR unknown subcommand")
+        );
         assert!(run(&mut db, &mut c, &["object", "help"]).starts_with("*15\r\n"));
     }
 
@@ -440,7 +478,10 @@ mod tests {
         let v1 = run(&mut db, &mut c, &["debug", "digest-value", "h", "nokey"]);
         let mut db2 = Db::new();
         run(&mut db2, &mut c, &["hset", "h", "b", "2", "a", "1"]);
-        assert_eq!(run(&mut db2, &mut c, &["debug", "digest-value", "h", "nokey"]), v1);
+        assert_eq!(
+            run(&mut db2, &mut c, &["debug", "digest-value", "h", "nokey"]),
+            v1
+        );
         assert!(v1.ends_with(&zero));
         run(&mut db, &mut c, &["rpush", "l", "z"]);
         assert_ne!(run(&mut db, &mut c, &["debug", "digest"]), d1);
@@ -452,15 +493,31 @@ mod tests {
         assert_eq!(run(&mut db, &mut c, &["debug", "sleep", "0"]), "+OK\r\n");
         assert_eq!(run(&mut db, &mut c, &["debug", "jmap"]), "+OK\r\n");
         assert_eq!(
-            run(&mut db, &mut c, &["debug", "quicklist-packed-threshold", "100"]),
+            run(
+                &mut db,
+                &mut c,
+                &["debug", "quicklist-packed-threshold", "100"]
+            ),
             "+OK\r\n"
         );
-        assert_eq!(run(&mut db, &mut c, &["debug", "object", "k"]), "-ERR no such key\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["debug", "object", "k"]),
+            "-ERR no such key\r\n"
+        );
         run(&mut db, &mut c, &["rpush", "k", "a"]);
         let line = run(&mut db, &mut c, &["debug", "object", "k"]);
-        assert!(line.contains(" encoding:listpack ") && line.contains("ql_nodes:1"), "{line}");
+        assert!(
+            line.contains(" encoding:listpack ") && line.contains("ql_nodes:1"),
+            "{line}"
+        );
         assert!(run(&mut db, &mut c, &["debug", "nope"]).starts_with("-ERR unknown subcommand"));
-        assert_eq!(run(&mut db, &mut c, &["debug", "protocol", "map"]), "*6\r\n:0\r\n:0\r\n:1\r\n:1\r\n:2\r\n:0\r\n");
-        assert_eq!(run(&mut db, &mut c, &["debug", "set-active-expire", "1"]), "+OK\r\n");
+        assert_eq!(
+            run(&mut db, &mut c, &["debug", "protocol", "map"]),
+            "*6\r\n:0\r\n:0\r\n:1\r\n:1\r\n:2\r\n:0\r\n"
+        );
+        assert_eq!(
+            run(&mut db, &mut c, &["debug", "set-active-expire", "1"]),
+            "+OK\r\n"
+        );
     }
 }

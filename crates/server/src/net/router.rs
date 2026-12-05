@@ -1095,7 +1095,9 @@ impl Router {
     async fn debug_global(&self, argv: Vec<Bytes>, out: &mut BytesMut) -> Step {
         let done = if argv[1].eq_ignore_ascii_case(b"DIGEST") {
             if argv.len() != 2 {
-                return self.exec_on(self.id, &mut ClientState::default(), argv, out).await;
+                return self
+                    .exec_on(self.id, &mut ClientState::default(), argv, out)
+                    .await;
             }
             self.all(|s| cmd::debug::digest_dbs(s.dbs.iter()))
                 .await

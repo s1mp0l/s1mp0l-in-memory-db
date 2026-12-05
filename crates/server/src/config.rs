@@ -121,7 +121,6 @@ pub fn set_active_expire(on: bool) {
     ACTIVE_EXPIRE.store(on, Ordering::Relaxed);
 }
 
-
 /// Memory limit in bytes; 0 = unlimited.
 pub fn maxmemory() -> u64 {
     MAXMEMORY.load(Ordering::Relaxed)

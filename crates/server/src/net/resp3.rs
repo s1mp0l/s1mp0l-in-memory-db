@@ -76,7 +76,11 @@ pub fn shape_of(client: &ClientState, argv: &[Bytes]) -> Shape {
         return Shape::plain();
     };
     let name = name.to_ascii_lowercase();
-    let sub = |i: usize| argv.get(i).map(|a| a.to_ascii_lowercase()).unwrap_or_default();
+    let sub = |i: usize| {
+        argv.get(i)
+            .map(|a| a.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
     let s = match &name[..] {
         b"exec" => match &client.multi {
             Some(m) => S::Tuple(
@@ -119,19 +123,16 @@ pub fn shape_of(client: &ClientState, argv: &[Bytes]) -> Shape {
                 rest: S::Push,
             };
         }
-        b"debug" if sub(1) == b"protocol" => {
-            let s = match &sub(2)[..] {
-                b"double" => S::Double,
-                b"bignum" => S::BigNum,
-                b"set" => S::Set,
-                b"map" => S::MapOf(Box::new(S::Bool)),
-                b"verbatim" => S::Verbatim,
-                b"true" | b"false" => S::Bool,
-                b"push" => S::Push,
-                _ => S::Plain,
-            };
-            s
-        }
+        b"debug" if sub(1) == b"protocol" => match &sub(2)[..] {
+            b"double" => S::Double,
+            b"bignum" => S::BigNum,
+            b"set" => S::Set,
+            b"map" => S::MapOf(Box::new(S::Bool)),
+            b"verbatim" => S::Verbatim,
+            b"true" | b"false" => S::Bool,
+            b"push" => S::Push,
+            _ => S::Plain,
+        },
         _ => S::Plain,
     };
     Shape::one(s)
@@ -301,16 +302,28 @@ mod tests {
     #[test]
     fn shapes() {
         assert_eq!(conv(b"$-1\r\n", &["get", "k"]), "_\r\n");
-        assert_eq!(conv(b"*2\r\n$1\r\na\r\n$-1\r\n", &["mget", "a", "b"]), "*2\r\n$1\r\na\r\n_\r\n");
         assert_eq!(
-            conv(b"*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n", &["HGETALL", "h"]),
+            conv(b"*2\r\n$1\r\na\r\n$-1\r\n", &["mget", "a", "b"]),
+            "*2\r\n$1\r\na\r\n_\r\n"
+        );
+        assert_eq!(
+            conv(
+                b"*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n",
+                &["HGETALL", "h"]
+            ),
             "%2\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n"
         );
-        assert_eq!(conv(b"*1\r\n$1\r\na\r\n", &["smembers", "s"]), "~1\r\n$1\r\na\r\n");
+        assert_eq!(
+            conv(b"*1\r\n$1\r\na\r\n", &["smembers", "s"]),
+            "~1\r\n$1\r\na\r\n"
+        );
         assert_eq!(conv(b"$3\r\n1.5\r\n", &["zscore", "z", "m"]), ",1.5\r\n");
         assert_eq!(conv(b"$-1\r\n", &["zscore", "z", "m"]), "_\r\n");
         assert_eq!(
-            conv(b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\ninf\r\n", &["zrange", "z", "0", "-1", "withscores"]),
+            conv(
+                b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\ninf\r\n",
+                &["zrange", "z", "0", "-1", "withscores"]
+            ),
             "*2\r\n*2\r\n$1\r\na\r\n,1\r\n*2\r\n$1\r\nb\r\n,inf\r\n"
         );
         assert_eq!(
@@ -331,10 +344,16 @@ mod tests {
         assert_eq!(conv(b"*-1\r\n", &["exec"]), "_\r\n");
         assert_eq!(conv(b":1\r\n", &["debug", "protocol", "true"]), "#t\r\n");
         assert_eq!(
-            conv(b"*6\r\n:0\r\n:0\r\n:1\r\n:1\r\n:2\r\n:0\r\n", &["debug", "protocol", "map"]),
+            conv(
+                b"*6\r\n:0\r\n:0\r\n:1\r\n:1\r\n:2\r\n:0\r\n",
+                &["debug", "protocol", "map"]
+            ),
             "%3\r\n:0\r\n#f\r\n:1\r\n#t\r\n:2\r\n#f\r\n"
         );
         // A bulk string that merely contains "$-1\r\n" is left alone.
-        assert_eq!(conv(b"$5\r\n$-1\r\n\r\n", &["get", "k"]), "$5\r\n$-1\r\n\r\n");
+        assert_eq!(
+            conv(b"$5\r\n$-1\r\n\r\n", &["get", "k"]),
+            "$5\r\n$-1\r\n\r\n"
+        );
     }
 }

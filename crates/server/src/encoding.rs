@@ -126,7 +126,10 @@ mod tests {
         is.insert(1);
         assert_eq!(name(&Value::Set(SetRepr::Int(is)), true), "intset");
         let small: HashSet<Bytes> = (0..128).map(|i| Bytes::from(format!("m{i}"))).collect();
-        assert_eq!(name(&Value::Set(SetRepr::Hash(small.clone())), false), "listpack");
+        assert_eq!(
+            name(&Value::Set(SetRepr::Hash(small.clone())), false),
+            "listpack"
+        );
         assert_eq!(name(&Value::Set(SetRepr::Hash(small)), true), "hashtable");
         let big: HashSet<Bytes> = (0..129).map(|i| Bytes::from(format!("m{i}"))).collect();
         assert_eq!(name(&Value::Set(SetRepr::Hash(big)), false), "hashtable");

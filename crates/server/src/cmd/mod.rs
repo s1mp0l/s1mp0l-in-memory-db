@@ -5,8 +5,8 @@ mod expire;
 mod hash;
 pub mod keys;
 mod list;
-mod replcmd;
 pub mod pubsub;
+mod replcmd;
 pub mod server;
 mod set;
 mod string;
@@ -593,7 +593,9 @@ impl Runner<'_> {
         let replica = self.dbs[0].is_replica();
         if replica {
             let ignore = spec.flags.contains(CmdFlags::WRITE);
-            self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(ignore));
+            self.dbs
+                .iter_mut()
+                .for_each(|d| d.set_expiry_ignored(ignore));
         }
         let (before, rest) = self.dbs.split_at_mut(dbi);
         let (db, after) = rest.split_first_mut().expect("db index in range");
@@ -612,7 +614,9 @@ impl Runner<'_> {
         (spec.handler)(&mut ctx, argv);
         let (dirty, rewrite, effects) = (ctx.dirty, ctx.rewrite.take(), ctx.effects);
         if replica {
-            self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(false));
+            self.dbs
+                .iter_mut()
+                .for_each(|d| d.set_expiry_ignored(false));
         }
         for e in effects {
             match e {

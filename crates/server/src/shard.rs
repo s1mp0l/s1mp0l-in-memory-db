@@ -491,7 +491,8 @@ impl Shard {
         let limit = config::maxmemory();
         // A replica does not evict (Redis `replica-ignore-maxmemory`): its master does, and
         // the deletions arrive as `DEL`.
-        limit == 0 || self.dbs[0].is_replica()
+        limit == 0
+            || self.dbs[0].is_replica()
             || self.evictor.perform(
                 &mut self.dbs,
                 limit,
@@ -835,7 +836,9 @@ impl Shard {
                 (db, k, v)
             })
             .collect();
-        self.dbs.iter_mut().for_each(|d| d.set_expiry_ignored(false));
+        self.dbs
+            .iter_mut()
+            .for_each(|d| d.set_expiry_ignored(false));
         states
     }
 

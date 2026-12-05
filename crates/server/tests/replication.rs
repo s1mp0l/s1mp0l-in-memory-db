@@ -213,10 +213,7 @@ fn load_dataset(m: &mut Client, n: usize) {
 }
 
 fn check_types(r: &mut Client) {
-    assert_eq!(
-        r.cmd(&["HGET", "h", "f2"]),
-        R::Bulk(Some(b"b".to_vec()))
-    );
+    assert_eq!(r.cmd(&["HGET", "h", "f2"]), R::Bulk(Some(b"b".to_vec())));
     assert_eq!(
         r.cmd(&["LRANGE", "l", "0", "-1"]),
         R::Arr(Some(vec![
@@ -257,7 +254,9 @@ fn full_sync_and_live(master_n: usize, replica_n: usize) {
     assert_eq!(m.cmd(&["INCRBY", "counter", "5"]), R::Int(5));
     assert_eq!(m.cmd(&["DEL", "k1", "k2", "k3"]), R::Int(3));
     assert_eq!(
-        m.cmd(&["MSET", "m1", "a", "m2", "b", "m3", "c", "m4", "d", "m5", "e"]),
+        m.cmd(&[
+            "MSET", "m1", "a", "m2", "b", "m3", "c", "m4", "d", "m5", "e"
+        ]),
         ok()
     );
     assert_eq!(m.cmd(&["HSET", "h", "f3", "c"]), R::Int(1));
@@ -349,7 +348,7 @@ fn writes_during_sync(master_n: usize, replica_n: usize) {
                     c.cmd(&["SET", &k, &format!("w{w}-{i}")]);
                     c.cmd(&["SET", &format!("new{w}-{i}"), "n"]);
                     c.cmd(&["INCR", &format!("c{}", i % 50)]);
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         c.cmd(&["DEL", &format!("k{}", (i * 31 + 7) % 20_000)]);
                     }
                     i += 1;
@@ -450,7 +449,10 @@ fn transactions_stay_atomic_on_replica() {
     }
     stop.store(true, Ordering::Relaxed);
     let transfers = writer.join().unwrap();
-    assert!(transfers > 10 && reads > 10, "{transfers} transfers, {reads} reads");
+    assert!(
+        transfers > 10 && reads > 10,
+        "{transfers} transfers, {reads} reads"
+    );
     wait_sync(&master);
     assert_eq!(dump(&mut r), dump(&mut m));
 }
@@ -476,7 +478,10 @@ fn cross_shard_commands_of_a_sharded_master_arrive_completely() {
     }
     m.cmd(&["RENAME", "ms0", "renamed0"]);
     assert!(matches!(m.cmd(&["EXEC"]), R::Arr(Some(_))));
-    assert_eq!(m.cmd(&["SUNIONSTORE", "u", "nosuch1", "nosuch2"]), R::Int(0));
+    assert_eq!(
+        m.cmd(&["SUNIONSTORE", "u", "nosuch1", "nosuch2"]),
+        R::Int(0)
+    );
     assert_eq!(m.cmd(&["SADD", "s1", "a", "b"]), R::Int(2));
     assert_eq!(m.cmd(&["SADD", "s2", "c"]), R::Int(1));
     assert_eq!(m.cmd(&["SUNIONSTORE", "u", "s1", "s2"]), R::Int(3));
@@ -512,7 +517,10 @@ fn expiry_is_propagated_as_del() {
     let size = int(r.cmd(&["DBSIZE"]));
     let ttl = int(r.cmd(&["PTTL", "gone"]));
     stop("-CONT");
-    assert_eq!(hidden, None, "an expired key is hidden from reads on the replica");
+    assert_eq!(
+        hidden, None,
+        "an expired key is hidden from reads on the replica"
+    );
     assert_eq!(size, 2, "the replica must not delete it by itself");
     assert_eq!(ttl, -2);
     // The master's active expiry deletes it and sends DEL.

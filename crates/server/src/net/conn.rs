@@ -96,10 +96,9 @@ async fn run(
                 break;
             }
             while !queue.is_empty() {
-                if queue.front().is_some_and(|a| is_psync(a)) {
+                if let Some(argv) = queue.pop_front_if(|a| is_psync(a)) {
                     // A replica (stage 11C): this connection becomes its stream.
                     write_out(stream, r, &mut out).await?;
-                    let argv = queue.pop_front().expect("checked");
                     return crate::repl::master::serve(stream, r, argv, &mut inbuf).await;
                 }
                 match r.dispatch_next(client, &mut queue, &mut out).await {

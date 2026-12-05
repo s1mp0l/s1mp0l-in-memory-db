@@ -24,7 +24,7 @@ pub mod backlog;
 pub mod master;
 pub mod replica;
 
-use crate::cmd::{CmdFlags, ClientState};
+use crate::cmd::{ClientState, CmdFlags};
 use crate::net::router::Step;
 use crate::net::server::Router;
 use bytes::{Bytes, BytesMut};
@@ -397,8 +397,7 @@ pub async fn intercept(
 }
 
 async fn replicaof(r: &Router, argv: &[Bytes], out: &mut BytesMut) -> Step {
-    let no_one =
-        argv[1].eq_ignore_ascii_case(b"NO") && argv[2].eq_ignore_ascii_case(b"ONE");
+    let no_one = argv[1].eq_ignore_ascii_case(b"NO") && argv[2].eq_ignore_ascii_case(b"ONE");
     if no_one {
         {
             let mut st = state();
@@ -540,8 +539,7 @@ pub fn client_kill(argv: &[Bytes]) -> Option<&'static str> {
     if argv[3].eq_ignore_ascii_case(b"master") {
         LINK_RESET.notify_waiters();
         Some("master")
-    } else if argv[3].eq_ignore_ascii_case(b"replica") || argv[3].eq_ignore_ascii_case(b"slave")
-    {
+    } else if argv[3].eq_ignore_ascii_case(b"replica") || argv[3].eq_ignore_ascii_case(b"slave") {
         KILL_REPLICAS.notify_waiters();
         Some("replica")
     } else {

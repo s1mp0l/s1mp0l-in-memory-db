@@ -424,11 +424,7 @@ impl Db {
     /// every key as live, like Redis applying its master's stream; a read hides expired keys.
     pub fn set_expiry_ignored(&mut self, ignore: bool) {
         if self.expiry != Expiry::Normal {
-            self.expiry = if ignore {
-                Expiry::Ignore
-            } else {
-                Expiry::Hide
-            };
+            self.expiry = if ignore { Expiry::Ignore } else { Expiry::Hide };
         }
     }
 

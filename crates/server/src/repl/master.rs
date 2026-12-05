@@ -104,7 +104,9 @@ pub async fn serve(
             feed_off += v.len() as u64;
             held.extend_from_slice(&v);
             if held.len() > HELD_LIMIT {
-                eprintln!("rudis: replication: too much written during the full sync; dropping the replica");
+                eprintln!(
+                    "rudis: replication: too much written during the full sync; dropping the replica"
+                );
                 return Ok(());
             }
         } else if out.len() < OUT_HIGH {

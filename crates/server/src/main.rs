@@ -72,7 +72,11 @@ fn replicaof_arg() -> Option<(String, u16)> {
         if a.starts_with("--") {
             break;
         }
-        words.extend(a.split([' ', ':']).filter(|w| !w.is_empty()).map(String::from));
+        words.extend(
+            a.split([' ', ':'])
+                .filter(|w| !w.is_empty())
+                .map(String::from),
+        );
     }
     match words.as_slice() {
         [host, port, ..] => match port.parse::<u16>() {

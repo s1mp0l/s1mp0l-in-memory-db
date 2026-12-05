@@ -510,7 +510,11 @@ fn sync(a: &Args) {
     let base = info_field(&call(&mut mw, &mut mr, &[b"INFO"]), "used_memory").unwrap_or(0);
     let port = a.port.to_string();
     let start = Instant::now();
-    let reply = call(&mut w, &mut r, &[b"REPLICAOF", b"127.0.0.1", port.as_bytes()]);
+    let reply = call(
+        &mut w,
+        &mut r,
+        &[b"REPLICAOF", b"127.0.0.1", port.as_bytes()],
+    );
     println!("REPLICAOF -> {reply}");
     let mut peak = base;
     loop {
@@ -518,9 +522,8 @@ fn sync(a: &Args) {
         if info.contains("master_link_status:up") {
             break;
         }
-        peak = peak.max(
-            info_field(&call(&mut mw, &mut mr, &[b"INFO"]), "used_memory").unwrap_or(0),
-        );
+        peak =
+            peak.max(info_field(&call(&mut mw, &mut mr, &[b"INFO"]), "used_memory").unwrap_or(0));
         std::thread::sleep(Duration::from_millis(10));
     }
     let keys = call(&mut w, &mut r, &[b"DBSIZE"]);

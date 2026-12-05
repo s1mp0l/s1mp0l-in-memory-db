@@ -138,6 +138,40 @@ pub fn encode_command<A: AsRef<[u8]>>(buf: &mut Vec<u8>, argv: &[A]) {
     }
 }
 
+/// Append `argv` to `buf`, preceded by `SELECT` when the database changes.
+fn feed_into<A: AsRef<[u8]>>(buf: &mut Vec<u8>, cur_db: &mut Option<usize>, db: usize, argv: &[A]) {
+    if *cur_db != Some(db) {
+        encode_command(buf, &[&b"SELECT"[..], db.to_string().as_bytes()]);
+        *cur_db = Some(db);
+    }
+    encode_command(buf, argv);
+}
+
+/// Commands logged by a transaction on one shard while it runs (stage 11A), appended to the
+/// AOF as one group when it ends (`Aof::append_group`).
+#[derive(Default)]
+pub struct LogBuf {
+    buf: Vec<u8>,
+    cur_db: Option<usize>,
+    feeds: usize,
+}
+
+impl LogBuf {
+    pub fn feed<A: AsRef<[u8]>>(&mut self, db: usize, argv: &[A]) {
+        feed_into(&mut self.buf, &mut self.cur_db, db, argv);
+        self.feeds += 1;
+    }
+
+    /// See `Aof::feed_key`.
+    pub fn feed_key(&mut self, db: usize, key: &Bytes, value: Option<(&Value, Option<u64>)>) {
+        self.feed(db, &[&b"DEL"[..], key]);
+        if let Some((v, t)) = value {
+            rewrite_entry(&mut self.buf, key, v, t);
+            self.feeds += 1;
+        }
+    }
+}
+
 pub struct Aof {
     cfg: AofConfig,
     /// This shard's file (`AofConfig::shard_path`).
@@ -183,12 +217,27 @@ impl Aof {
 
     /// Queue one command executed in database `db`.
     pub fn feed<A: AsRef<[u8]>>(&mut self, db: usize, argv: &[A]) {
-        if self.cur_db != Some(db) {
-            encode_command(&mut self.buf, &[&b"SELECT"[..], db.to_string().as_bytes()]);
-            self.cur_db = Some(db);
-        }
-        encode_command(&mut self.buf, argv);
+        feed_into(&mut self.buf, &mut self.cur_db, db, argv);
         self.feeds += 1;
+    }
+
+    /// Append the commands a transaction logged on this shard (stage 11A: they are buffered
+    /// apart while it runs, since other commands of the shard may run between its hops), as one
+    /// group: wrapped in `MULTI` / `EXEC` if there is more than one.
+    pub fn append_group(&mut self, g: LogBuf) {
+        if g.feeds == 0 {
+            return;
+        }
+        let wrap = g.feeds > 1 && self.multi_mark.is_none();
+        if wrap {
+            encode_command(&mut self.buf, &[&b"MULTI"[..]]);
+        }
+        self.buf.extend_from_slice(&g.buf);
+        if wrap {
+            encode_command(&mut self.buf, &[&b"EXEC"[..]]);
+        }
+        self.cur_db = g.cur_db;
+        self.feeds += g.feeds;
     }
 
     /// Start a group of commands that loading must apply all or nothing (this shard's part of a

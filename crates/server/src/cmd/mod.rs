@@ -82,6 +82,9 @@ pub struct ClientState {
     pub blocked: Option<Blocked>,
     pub subscriptions: HashSet<Bytes>,
     pub patterns: Vec<Bytes>,
+    /// Stage 11A: the commands run as part of this transaction, which already holds intents on
+    /// their keys (they skip the intent check; what they log goes to its AOF group).
+    pub tx: Option<u64>,
 }
 
 impl ClientState {

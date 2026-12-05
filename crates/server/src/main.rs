@@ -8,6 +8,7 @@ mod mem;
 mod net;
 mod persist;
 mod shard;
+mod txn;
 
 #[global_allocator]
 static ALLOC: mem::CountingAlloc = mem::CountingAlloc;

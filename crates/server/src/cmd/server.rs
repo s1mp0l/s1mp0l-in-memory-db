@@ -134,6 +134,8 @@ pub struct InfoStats {
     pub threads: usize,
     /// Jobs waiting in each shard's queue (unbounded channels hide overload otherwise).
     pub queue_lens: Vec<usize>,
+    /// Transactions scheduled on each shard (stage 11A).
+    pub tx_queue_lens: Vec<usize>,
 }
 
 pub fn format_info(st: &InfoStats) -> String {
@@ -145,7 +147,9 @@ pub fn format_info(st: &InfoStats) -> String {
         st.threads
     ));
     let queues: Vec<String> = st.queue_lens.iter().map(|n| n.to_string()).collect();
-    s.push_str(&format!("shard_queue_lengths:{}\r\n\r\n", queues.join(",")));
+    s.push_str(&format!("shard_queue_lengths:{}\r\n", queues.join(",")));
+    let txq: Vec<String> = st.tx_queue_lens.iter().map(|n| n.to_string()).collect();
+    s.push_str(&format!("tx_queue_lengths:{}\r\n\r\n", txq.join(",")));
     let used = mem::used_memory() as u64;
     let max = config::maxmemory();
     s.push_str(&format!(
@@ -185,6 +189,7 @@ pub fn info(ctx: &mut Ctx, _argv: &[Bytes]) {
         keys: ctx.db.len(),
         threads: 1,
         queue_lens: vec![0],
+        tx_queue_lens: vec![0],
     };
     ctx.out.bulk(format_info(&st).as_bytes());
 }

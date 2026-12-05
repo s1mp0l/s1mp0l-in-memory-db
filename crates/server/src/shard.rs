@@ -15,6 +15,7 @@ use crate::mem;
 use crate::persist::aof::{self, Aof, AofConfig};
 use crate::persist::job::{self, Chunk, Target};
 use crate::persist::manifest::ShardFiles;
+use crate::txn::{self, TxId, TxKeys, TxTable};
 use bytes::{Bytes, BytesMut};
 use resp::RespWrite;
 use std::collections::HashMap;
@@ -132,6 +133,9 @@ pub enum Exec {
     /// Nothing ran: memory is over the limit, this shard cannot evict, and the command would be
     /// refused (see `Oom::Ask`).
     NeedMemory,
+    /// Nothing ran: a transaction holds a conflicting intent on one of its keys (stage 11A).
+    /// The router schedules it as a transaction of this shard, to run in its turn.
+    Locked,
 }
 
 pub struct Shard {
@@ -159,6 +163,12 @@ pub struct Shard {
     /// Replies to send once the AOF buffer is written (`flush`).
     deferred: Vec<Box<dyn FnOnce() + Send>>,
     last_cron: Instant,
+    /// Transactions scheduled here and their intents on keys (stage 11A).
+    txs: TxTable,
+    /// This shard is inside the global barrier: commands skip the intent check.
+    in_barrier: bool,
+    /// Keys with data for blocked clients whose command waits for a transaction to end.
+    stalled: Vec<(usize, Bytes)>,
     /// Set by the shutdown message; the shard loop exits after the current batch.
     pub stopping: bool,
 }
@@ -189,6 +199,9 @@ impl Shard {
             deferred: Vec::new(),
             last_cron: Instant::now(),
             stopping: false,
+            txs: TxTable::default(),
+            in_barrier: false,
+            stalled: Vec::new(),
         }
     }
 
@@ -475,6 +488,9 @@ impl Shard {
         out: &mut BytesMut,
         oom: Oom,
     ) -> Exec {
+        if self.must_wait(client, argv) {
+            return Exec::Locked;
+        }
         self.refresh_time();
         let local_fail = !self.evict_to_limit();
         let oom = match oom {
@@ -497,7 +513,7 @@ impl Shard {
             oom,
             self.waiters.len(),
         );
-        self.log_command(&outcome.log);
+        self.log_command(client.tx, &outcome.log);
         self.apply_effects(effects);
         let res = match client.blocked.take() {
             Some(b) => {
@@ -517,12 +533,25 @@ impl Shard {
         res
     }
 
-    fn log_command(&mut self, log: &[(usize, Vec<Bytes>)]) {
+    /// Log what a command changed; a command of transaction `tx` logs to its group instead.
+    fn log_command(&mut self, tx: Option<TxId>, log: &[(usize, Vec<Bytes>)]) {
         if self.aof.is_none() {
             return;
         }
         // Evictions and expiries not attributed to a command come first.
         self.log_deletes();
+        if let Some(buf) = tx.and_then(|t| self.txs.log_of(t)) {
+            // The group gets its own MULTI / EXEC (an EXEC run inside logs them too).
+            for (db, cmd) in log {
+                if !(cmd.len() == 1
+                    && (cmd[0].eq_ignore_ascii_case(b"MULTI")
+                        || cmd[0].eq_ignore_ascii_case(b"EXEC")))
+                {
+                    buf.feed(*db, cmd);
+                }
+            }
+            return;
+        }
         let aof = self.aof.as_mut().expect("checked");
         for (db, cmd) in log {
             aof.feed(*db, cmd);
@@ -614,10 +643,25 @@ impl Shard {
                         notify.notify_one();
                         break;
                     }
+                    if self.waiter_locked(&w.blocked.argv) {
+                        // A transaction holds one of its keys: served when it ends (the ones
+                        // behind it wait too, to keep the order).
+                        self.stalled.push((dbi, k.clone()));
+                        break;
+                    }
                     self.wake(id);
                 }
             }
         }
+    }
+
+    /// Whether the blocked command `argv` must not run now: a transaction holds an intent on one
+    /// of its keys (it would see or change the transaction's keys in the middle of it).
+    fn waiter_locked(&self, argv: &[Bytes]) -> bool {
+        !self.txs.is_empty()
+            && !self.in_barrier
+            && txn::command_keys(&ClientState::default(), argv)
+                .is_some_and(|keys| keys.iter().any(|(k, m)| self.txs.conflicts(k, *m)))
     }
 
     /// Remove the waiter and take it out of every blocking queue.
@@ -654,7 +698,7 @@ impl Shard {
             false,
             self.waiters.len(),
         );
-        self.log_command(&outcome.log);
+        self.log_command(None, &outcome.log);
         self.apply_effects(effects);
         match client.blocked.take() {
             // Still nothing to take: keep waiting with the same reply channel.
@@ -769,12 +813,21 @@ impl Shard {
 
     /// Write back keys changed by a command run elsewhere (`None` deletes). Logged to the AOF
     /// as `DEL` plus the value's rewrite form; watchers and blocked clients see a change.
-    pub fn write_keys(&mut self, items: Vec<KeyState>) {
+    /// With `tx` the log goes to that transaction's group.
+    pub fn write_keys(&mut self, items: Vec<KeyState>, tx: Option<TxId>) {
         self.refresh_time();
         self.log_deletes();
         for (db, k, v) in items {
-            if let Some(aof) = &mut self.aof {
-                aof.feed_key(db, &k, v.as_ref().map(|(v, t)| (v, *t)));
+            let value = v.as_ref().map(|(v, t)| (v, *t));
+            if self.aof.is_some() {
+                match tx.and_then(|t| self.txs.log_of(t)) {
+                    Some(buf) => buf.feed_key(db, &k, value),
+                    None => {
+                        if let Some(aof) = &mut self.aof {
+                            aof.feed_key(db, &k, value);
+                        }
+                    }
+                }
             }
             match v {
                 None => {
@@ -811,15 +864,66 @@ impl Shard {
     /// The global barrier reached this shard: what it logs until `end_barrier` is one group
     /// for the AOF loader (`MULTI` / `EXEC` if more than one command).
     pub fn begin_barrier(&mut self) {
+        self.in_barrier = true;
         if let Some(aof) = &mut self.aof {
             aof.begin_multi();
         }
     }
 
     pub fn end_barrier(&mut self) {
+        self.in_barrier = false;
         if let Some(aof) = &mut self.aof {
             aof.end_multi();
         }
+    }
+
+    // ---------------------------------------------------------------- transactions (11A)
+
+    /// Whether a command outside any transaction must wait: one of its keys carries a
+    /// conflicting intent of a scheduled transaction (`txn::TxTable::conflicts`). One branch
+    /// when no transaction is scheduled here (the usual fast path).
+    fn must_wait(&self, client: &ClientState, argv: &[Bytes]) -> bool {
+        if self.txs.is_empty() || self.in_barrier || client.tx.is_some() {
+            return false;
+        }
+        txn::command_keys(client, argv)
+            .is_some_and(|keys| keys.iter().any(|(k, m)| self.txs.conflicts(k, *m)))
+    }
+
+    /// Queue transaction `id` here with its intents on `keys` (see `TxTable::schedule`).
+    pub fn tx_schedule(
+        &mut self,
+        id: TxId,
+        keys: TxKeys,
+        global: bool,
+        notify: oneshot::Sender<()>,
+    ) -> bool {
+        self.txs.schedule(id, keys, global, notify)
+    }
+
+    /// Transaction `id` ended here (or was cancelled; nothing if it is not scheduled here):
+    /// append its AOF group, drop its intents (activating the transactions waiting for it), and
+    /// serve the blocked clients that waited for its keys.
+    pub fn tx_release(&mut self, id: TxId) {
+        let Some(log) = self.txs.remove(id) else {
+            return;
+        };
+        self.log_deletes();
+        if let Some(aof) = &mut self.aof {
+            aof.append_group(log);
+        }
+        if !self.stalled.is_empty() {
+            for (db, k) in std::mem::take(&mut self.stalled) {
+                self.dbs[db].signal_ready(&k);
+            }
+            self.refresh_time();
+            self.serve_ready_keys();
+        }
+    }
+
+    /// Transactions scheduled here (INFO `tx_queue_lengths`).
+    pub fn tx_queue_len(&self) -> usize {
+        self.txs.len()
     }
 
     // ---------------------------------------------------------------- pipelines
@@ -827,7 +931,8 @@ impl Shard {
     /// Run consecutive pipelined commands of one connection whose keys all belong to this shard
     /// (one message instead of one per command). Returns the replies and the end offset of
     /// each one. It stops before a command that needs memory freed on other shards first
-    /// (`Exec::NeedMemory`); the connection runs the rest one by one.
+    /// (`Exec::NeedMemory`) or one that must wait for a transaction (`Exec::Locked`); the
+    /// connection runs the rest one by one.
     pub fn execute_batch(
         &mut self,
         id: usize,
@@ -844,7 +949,7 @@ impl Shard {
         for argv in cmds {
             match self.execute(&mut c, argv, &mut out, Oom::Ask) {
                 Exec::Done => ends.push(out.len()),
-                Exec::NeedMemory => break,
+                Exec::NeedMemory | Exec::Locked => break,
                 Exec::Blocked(_) => {
                     // Not expected: blocking commands are not batched.
                     self.cancel_blocked(id);

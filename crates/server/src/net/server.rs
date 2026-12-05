@@ -4,7 +4,9 @@
 
 use super::conn;
 use crate::shard::{Shard, SnapState};
+use crate::txn::{self, TxId, TxKeys};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -186,6 +188,11 @@ impl Router {
     pub async fn barrier(&self) -> Option<BarrierGuard> {
         assert!(!self.in_barrier(), "the barrier is not reentrant");
         let lock = BARRIER_LOCK.lock().await;
+        // Stage 11A: first a global transaction on every shard, so that no transaction is in
+        // the middle of its hops while the shards are parked.
+        let all: BTreeMap<usize, TxKeys> = (0..self.n).map(|i| (i, Vec::new())).collect();
+        let tx = self.tx_begin(all, true).await?;
+        let gid = tx.id;
         let mut parked = Vec::with_capacity(self.n);
         let mut acks = Vec::with_capacity(self.n);
         let mut done = Vec::with_capacity(self.n);
@@ -207,6 +214,7 @@ impl Router {
                     job(s);
                 }
                 s.end_barrier();
+                s.tx_release(gid);
                 s.flush();
                 let _ = done_tx.send(());
             });
@@ -227,12 +235,19 @@ impl Router {
             _lock: lock,
             parked: Rc::clone(&self.parked),
             done: std::mem::take(&mut done),
+            tx,
         })
     }
 
     /// Resume the other shards and wait until each has written its AOF buffer.
     pub async fn release(&self, mut g: BarrierGuard) -> bool {
-        self.local.borrow_mut().end_barrier();
+        {
+            let mut s = self.local.borrow_mut();
+            s.end_barrier();
+            s.tx_release(g.tx.id);
+        }
+        // The parked shards release the global transaction as they resume.
+        g.tx.open = false;
         self.parked.borrow_mut().take();
         let mut ok = true;
         for d in std::mem::take(&mut g.done) {
@@ -241,9 +256,96 @@ impl Router {
         ok
     }
 
+    /// Stage 11A: schedule a transaction on the shards of `keys` (with its intents there) and
+    /// wait until it is active on all of them; its hops may then run (with `ClientState::tx`
+    /// or `TxGuard::id`). Rejected somewhere (a conflicting transaction with a larger id is
+    /// already active there): cancelled everywhere and scheduled again with a new id. `global`:
+    /// conflicts with every key (the global barrier). `None`: shutting down.
+    pub async fn tx_begin(&self, keys: BTreeMap<usize, TxKeys>, global: bool) -> Option<TxGuard> {
+        loop {
+            let id = txn::next_txid();
+            let g = TxGuard {
+                id,
+                shards: keys.keys().copied().collect(),
+                handles: Arc::clone(&self.shards),
+                open: true,
+            };
+            let mut pending = Vec::with_capacity(keys.len());
+            for (&s, ks) in &keys {
+                let (ntx, nrx) = oneshot::channel();
+                let ks = ks.clone();
+                let p = self.submit(s, move |sh| sh.tx_schedule(id, ks, global, ntx));
+                pending.push((p, nrx));
+            }
+            let mut active = Vec::with_capacity(pending.len());
+            let mut rejected = false;
+            for (p, nrx) in pending {
+                match p.get().await? {
+                    true => active.push(nrx),
+                    false => rejected = true,
+                }
+            }
+            if rejected {
+                if !self.tx_end(g).await {
+                    return None;
+                }
+                continue;
+            }
+            for a in active {
+                a.await.ok()?;
+            }
+            return Some(g);
+        }
+    }
+
+    /// The final hop of a transaction: release it on every shard (in parallel).
+    pub async fn tx_end(&self, mut g: TxGuard) -> bool {
+        g.open = false;
+        let id = g.id;
+        let pending: Vec<Pending<()>> = g
+            .shards
+            .iter()
+            .map(|&s| self.submit(s, move |sh| sh.tx_release(id)))
+            .collect();
+        let mut ok = true;
+        for p in pending {
+            ok &= p.get().await.is_some();
+        }
+        ok
+    }
+
     /// Write the local shard's AOF buffer and release its deferred replies.
     pub fn flush_local(&self) {
         self.local.borrow_mut().flush();
+    }
+}
+
+/// A transaction scheduled on some shards (stage 11A). Normally ended by `Router::tx_end` or
+/// by a final hop that releases it (then `release_by_hops`); if it is dropped while still open
+/// (the connection went away while it waited, or a panic) every shard releases it from its
+/// queue.
+pub struct TxGuard {
+    pub id: TxId,
+    shards: Vec<usize>,
+    handles: Arc<Vec<ShardHandle>>,
+    open: bool,
+}
+
+impl TxGuard {
+    /// Its final hops (already sent) release it on every shard.
+    pub fn release_by_hops(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        if self.open {
+            let id = self.id;
+            for &s in &self.shards {
+                drop(self.handles[s].submit(move |sh| sh.tx_release(id)));
+            }
+        }
     }
 }
 
@@ -257,6 +359,8 @@ pub struct BarrierGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
     parked: Parked,
     done: Vec<oneshot::Receiver<()>>,
+    /// The global transaction taken first.
+    tx: TxGuard,
 }
 
 impl Drop for BarrierGuard {

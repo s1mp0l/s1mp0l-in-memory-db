@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! loadgen [--port 6379] [--clients 200] [--threads 2] [--pipeline 1] [--seconds 5]
-//!         [--keys 100000] [--value 16] [--mode setget|hop|fill|probe] [--shards N]
+//!         [--keys 100000] [--value 16] [--mode setget|mset|mget|multi|hop|fill|probe] [--shards N] [--width 4]
 //!         [--job BGSAVE] [--job-at 2]
 //! ```
 //!
@@ -12,6 +12,9 @@
 //!   `SET`, half `GET` on random keys) to each connection, then reads all the replies, and
 //!   repeats (like redis-benchmark's event loop with `-P`). Prints requests per second and the
 //!   p50 / p99 of the round time (one round = one batch on every connection of a thread).
+//! - `mset` / `mget` / `multi`: the same loop with `MSET` / `MGET` of `--width` random keys, or a
+//!   transaction `MULTI`, `INCRBY` of `--width` random keys, `EXEC` (one operation each; with N
+//!   shards the keys are mostly on different shards).
 //! - `hop`: one connection; for each shard `s` of `--shards`, `GET` keys owned by `s` (same hash
 //!   as the server), non-pipelined and with `--pipeline`. The connection's own shard answers
 //!   without a channel hop (fast path); the others go through a channel to another thread.
@@ -39,6 +42,8 @@ struct Args {
     touch: Option<String>,
     /// `fill`: also build a set of this many members under the key `bigset`.
     bigset: u64,
+    /// `mset` / `mget` / `multi`: keys per command (per transaction for `multi`).
+    width: usize,
 }
 
 fn parse_args() -> Args {
@@ -56,6 +61,7 @@ fn parse_args() -> Args {
         job_at: 2.0,
         touch: None,
         bigset: 0,
+        width: 4,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut it = argv.iter();
@@ -75,6 +81,7 @@ fn parse_args() -> Args {
             "--job-at" => a.job_at = v.parse().expect("job-at"),
             "--touch" => a.touch = Some(v.clone()),
             "--bigset" => a.bigset = v.parse().expect("bigset"),
+            "--width" => a.width = v.parse().expect("width"),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -90,12 +97,22 @@ fn encode(buf: &mut Vec<u8>, args: &[&[u8]]) {
     }
 }
 
-/// Read one reply (simple string, error, integer or bulk string); errors abort the run.
+/// Read one reply (simple string, error, integer, bulk string or array); errors abort the run.
 fn read_reply(r: &mut BufReader<TcpStream>, line: &mut Vec<u8>) -> io::Result<()> {
     line.clear();
     r.read_until(b'\n', line)?;
     match line.first() {
         Some(b'+') | Some(b':') => Ok(()),
+        Some(b'*') => {
+            let n: i64 = std::str::from_utf8(&line[1..line.len() - 2])
+                .unwrap()
+                .parse()
+                .unwrap();
+            for _ in 0..n.max(0) {
+                read_reply(r, line)?;
+            }
+            Ok(())
+        }
         Some(b'-') => panic!("server error: {}", String::from_utf8_lossy(line)),
         Some(b'$') => {
             let n: i64 = std::str::from_utf8(&line[1..line.len() - 2])
@@ -149,7 +166,23 @@ fn percentile(v: &mut [Duration], p: f64) -> Duration {
     v[((v.len() as f64 - 1.0) * p) as usize]
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    SetGet,
+    Mset,
+    Mget,
+    Multi,
+}
+
 fn setget(a: &Args) {
+    let mode = match a.mode.as_str() {
+        "mset" => Mode::Mset,
+        "mget" => Mode::Mget,
+        "multi" => Mode::Multi,
+        _ => Mode::SetGet,
+    };
+    // Replies per operation: MULTI, QUEUED per command, EXEC.
+    let replies = if mode == Mode::Multi { a.width + 2 } else { 1 };
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
     let value = vec![b'x'; a.value];
@@ -157,7 +190,7 @@ fn setget(a: &Args) {
         .map(|t| {
             let n = a.clients / a.threads + usize::from(t < a.clients % a.threads);
             let (stop, done, value) = (Arc::clone(&stop), Arc::clone(&done), value.clone());
-            let (port, pipeline, keys) = (a.port, a.pipeline, a.keys);
+            let (port, pipeline, keys, width) = (a.port, a.pipeline, a.keys, a.width);
             std::thread::spawn(move || {
                 let mut conns: Vec<_> = (0..n).map(|_| connect(port)).collect();
                 let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (t as u64 + 1));
@@ -169,17 +202,40 @@ fn setget(a: &Args) {
                     for (w, _) in conns.iter_mut() {
                         req.clear();
                         for i in 0..pipeline {
-                            let key = format!("key:{:012}", rng.next() % keys);
-                            if i % 2 == 0 {
-                                encode(&mut req, &[b"SET", key.as_bytes(), &value]);
-                            } else {
-                                encode(&mut req, &[b"GET", key.as_bytes()]);
+                            let mut key = || format!("key:{:012}", rng.next() % keys);
+                            match mode {
+                                Mode::SetGet if i % 2 == 0 => {
+                                    encode(&mut req, &[b"SET", key().as_bytes(), &value])
+                                }
+                                Mode::SetGet => encode(&mut req, &[b"GET", key().as_bytes()]),
+                                Mode::Mset => {
+                                    let ks: Vec<String> = (0..width).map(|_| key()).collect();
+                                    let mut args: Vec<&[u8]> = vec![b"MSET"];
+                                    for k in &ks {
+                                        args.push(k.as_bytes());
+                                        args.push(&value);
+                                    }
+                                    encode(&mut req, &args);
+                                }
+                                Mode::Mget => {
+                                    let ks: Vec<String> = (0..width).map(|_| key()).collect();
+                                    let mut args: Vec<&[u8]> = vec![b"MGET"];
+                                    args.extend(ks.iter().map(|k| k.as_bytes()));
+                                    encode(&mut req, &args);
+                                }
+                                Mode::Multi => {
+                                    encode(&mut req, &[b"MULTI"]);
+                                    for _ in 0..width {
+                                        encode(&mut req, &[b"INCRBY", key().as_bytes(), b"1"]);
+                                    }
+                                    encode(&mut req, &[b"EXEC"]);
+                                }
                             }
                         }
                         w.write_all(&req).expect("write");
                     }
                     for (_, r) in conns.iter_mut() {
-                        for _ in 0..pipeline {
+                        for _ in 0..pipeline * replies {
                             read_reply(r, &mut line).expect("read");
                         }
                     }
@@ -204,7 +260,8 @@ fn setget(a: &Args) {
     let p50 = percentile(&mut rounds, 0.5);
     let p99 = percentile(&mut rounds, 0.99);
     println!(
-        "clients={} threads={} pipeline={}: {:.0} req/s, round p50 {:.3} ms, p99 {:.3} ms",
+        "{} clients={} threads={} pipeline={}: {:.0} ops/s, round p50 {:.3} ms, p99 {:.3} ms",
+        a.mode,
         a.clients,
         a.threads,
         a.pipeline,
@@ -265,7 +322,7 @@ fn hop(a: &Args) {
 fn main() {
     let a = parse_args();
     match a.mode.as_str() {
-        "setget" => setget(&a),
+        "setget" | "mset" | "mget" | "multi" => setget(&a),
         "hop" => hop(&a),
         "fill" => fill(&a),
         "probe" => probe(&a),

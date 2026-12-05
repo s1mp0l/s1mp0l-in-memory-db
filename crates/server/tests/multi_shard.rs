@@ -317,6 +317,252 @@ fn server_wide_and_subscribe_inside_multi() {
     assert_eq!(c.read(), bulks(&["message", "news", "hi"]));
 }
 
+// ---------------- stage 11A: transactions with intents ----------------
+
+/// xorshift for the test threads.
+fn rnd(s: &mut u64) -> u64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
+fn int_of(r: &R) -> i64 {
+    match r {
+        R::Bulk(Some(v)) => std::str::from_utf8(v).unwrap().parse().unwrap(),
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+/// The invariant of the plan: transfers between accounts on different shards (MULTI, DECRBY,
+/// INCRBY, EXEC; some pairs share a shard and run on the fast path or wait there) while other
+/// clients read every account with one MGET (atomic across shards: shared intents) or inside
+/// MULTI: the sum read is always the initial one.
+fn transfers_keep_the_sum(shards: usize) {
+    let srv = common::TestServer::start_threads(shards, &[]);
+    let ks = keys("acct:", 2 * shards);
+    let mut setup = Client::connect(&srv);
+    for k in &ks {
+        assert_eq!(setup.cmd(&["set", k, "1000"]), ok());
+    }
+    let total = 1000 * ks.len() as i64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|t| {
+            let (port, ks, stop) = (srv.port, ks.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let mut c = Client(BufReader::new(s));
+                let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (t as u64 + 1);
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let a = &ks[(rnd(&mut seed) % ks.len() as u64) as usize];
+                    let b = &ks[(rnd(&mut seed) % ks.len() as u64) as usize];
+                    let amount = (rnd(&mut seed) % 50).to_string();
+                    // Pipelined: the whole transaction in one write.
+                    c.send(&["multi"]);
+                    c.send(&["decrby", a, &amount]);
+                    c.send(&["incrby", b, &amount]);
+                    c.send(&["exec"]);
+                    assert_eq!(c.read(), ok());
+                    assert_eq!(c.read(), queued());
+                    assert_eq!(c.read(), queued());
+                    let R::Arr(Some(r)) = c.read() else {
+                        panic!("exec")
+                    };
+                    assert_eq!(r.len(), 2);
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..2)
+        .map(|t| {
+            let (port, ks) = (srv.port, ks.clone());
+            std::thread::spawn(move || {
+                let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let mut c = Client(BufReader::new(s));
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                let mut mget: Vec<&str> = vec!["mget"];
+                mget.extend(ks.iter().map(String::as_str));
+                let (mut reads, mut distinct) = (0, std::collections::HashSet::new());
+                while Instant::now() < deadline {
+                    let vals = if t == 0 || reads % 2 == 0 {
+                        let R::Arr(Some(v)) = c.cmd(&mget) else {
+                            panic!("mget")
+                        };
+                        v
+                    } else {
+                        c.send(&["multi"]);
+                        for k in &ks {
+                            c.send(&["get", k]);
+                        }
+                        c.send(&["exec"]);
+                        for _ in 0..=ks.len() {
+                            c.read();
+                        }
+                        let R::Arr(Some(v)) = c.read() else {
+                            panic!("exec")
+                        };
+                        v
+                    };
+                    let parts: Vec<i64> = vals.iter().map(int_of).collect();
+                    assert_eq!(parts.iter().sum::<i64>(), total, "torn read: {parts:?}");
+                    distinct.insert(parts);
+                    reads += 1;
+                }
+                (reads, distinct.len())
+            })
+        })
+        .collect();
+    let mut seen = 0;
+    for r in readers {
+        let (reads, distinct) = r.join().unwrap();
+        assert!(reads > 0);
+        seen += distinct;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let moves: i64 = writers.into_iter().map(|t| t.join().unwrap()).sum();
+    assert!(moves > 0, "no transfer ran");
+    assert!(seen > 2, "the readers saw no transfer");
+    let R::Arr(Some(vals)) = setup.cmd(&{
+        let mut v = vec!["mget"];
+        v.extend(ks.iter().map(String::as_str));
+        v
+    }) else {
+        panic!("mget")
+    };
+    assert_eq!(vals.iter().map(int_of).sum::<i64>(), total);
+}
+
+#[test]
+fn transfers_keep_the_sum_4_shards() {
+    transfers_keep_the_sum(4);
+}
+
+#[test]
+fn transfers_keep_the_sum_8_shards() {
+    transfers_keep_the_sum(8);
+}
+
+/// MSET over every shard is atomic (a reader's MGET sees all keys from one MSET), and a key
+/// renamed back and forth across shards always exists under exactly one name.
+#[test]
+fn cross_shard_mset_and_rename_are_atomic() {
+    let srv = start();
+    let ks = keys("m", 8);
+    let mut setup = Client::connect(&srv);
+    assert_eq!(setup.cmd(&["set", "ren:a", "v"]), ok());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mset = {
+        let (port, ks, stop) = (srv.port, ks.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut c = Client(BufReader::new(
+                TcpStream::connect(("127.0.0.1", port)).unwrap(),
+            ));
+            let mut i = 0;
+            while !stop.load(Ordering::Relaxed) {
+                i += 1;
+                let v = i.to_string();
+                let mut args = vec!["mset"];
+                for k in &ks {
+                    args.push(k);
+                    args.push(&v);
+                }
+                assert_eq!(c.cmd(&args), ok());
+            }
+            i
+        })
+    };
+    let rename = {
+        let (port, stop) = (srv.port, Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut c = Client(BufReader::new(
+                TcpStream::connect(("127.0.0.1", port)).unwrap(),
+            ));
+            let mut i = 0;
+            while !stop.load(Ordering::Relaxed) {
+                assert_eq!(c.cmd(&["rename", "ren:a", "ren:b"]), ok());
+                assert_eq!(c.cmd(&["rename", "ren:b", "ren:a"]), ok());
+                i += 1;
+            }
+            i
+        })
+    };
+    let mut c = Client::connect(&srv);
+    let mut mget = vec!["mget"];
+    mget.extend(ks.iter().map(String::as_str));
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut reads = 0;
+    while Instant::now() < deadline {
+        let R::Arr(Some(vals)) = c.cmd(&mget) else {
+            panic!("mget")
+        };
+        assert!(vals.windows(2).all(|w| w[0] == w[1]), "torn MSET: {vals:?}");
+        assert_eq!(c.cmd(&["exists", "ren:a", "ren:b"]), int(1));
+        reads += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(mset.join().unwrap() > 0 && rename.join().unwrap() > 0 && reads > 0);
+}
+
+/// BGSAVE (global barrier) and FLUSHALL while cross-shard transactions run: no deadlock, and
+/// the transactions keep their invariant around the barrier.
+#[test]
+fn barrier_and_transactions_interleave() {
+    let dir = tempfile_dir("tx-barrier");
+    let srv = common::TestServer::start_threads(
+        common::threads().max(4),
+        &["--dir".into(), dir.to_string_lossy().into_owned()],
+    );
+    let ks = keys("b", 8);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|_| {
+            let (port, ks, stop) = (srv.port, ks.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut c = Client(BufReader::new(
+                    TcpStream::connect(("127.0.0.1", port)).unwrap(),
+                ));
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut args = vec!["mset"];
+                    for k in &ks {
+                        args.push(k);
+                        args.push("x");
+                    }
+                    assert_eq!(c.cmd(&args), ok());
+                    let mut d = vec!["del"];
+                    d.extend(ks.iter().map(String::as_str));
+                    let R::Int(gone) = c.cmd(&d) else {
+                        panic!("del")
+                    };
+                    assert!(gone == 0 || gone == 8, "DEL saw a torn state: {gone}");
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    let mut c = Client::connect(&srv);
+    for _ in 0..5 {
+        let r = c.cmd(&["bgsave"]);
+        assert!(matches!(r, R::Simple(_) | R::Err(_)), "{r:?}");
+        assert_eq!(c.cmd(&["flushall"]), ok());
+        sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(writers.into_iter().map(|t| t.join().unwrap()).sum::<i32>() > 0);
+}
+
+fn tempfile_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("rudis-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 // ---------------- cross-shard multi-key commands ----------------
 
 #[test]

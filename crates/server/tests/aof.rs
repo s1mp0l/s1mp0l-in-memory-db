@@ -506,7 +506,9 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
         .filter(|l| !l.starts_with('*') && !l.starts_with('$') && !l.is_empty())
         .collect();
     let joined = cmds.join(" ");
-    let at = joined.find("incr txa incr txa").expect("transaction logged");
+    let at = joined
+        .find("incr txa incr txa")
+        .expect("transaction logged");
     let before = joined[..at].trim_end();
     assert!(
         before.ends_with("MULTI") || before.ends_with("MULTI SELECT 2"),

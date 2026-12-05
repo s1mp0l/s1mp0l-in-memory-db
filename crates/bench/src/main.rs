@@ -226,7 +226,8 @@ fn setget(a: &Args) {
                                 Mode::Multi => {
                                     encode(&mut req, &[b"MULTI"]);
                                     for _ in 0..width {
-                                        encode(&mut req, &[b"INCRBY", key().as_bytes(), b"1"]);
+                                        let k = format!("acct:{:012}", rng.next() % keys);
+                                        encode(&mut req, &[b"INCRBY", k.as_bytes(), b"1"]);
                                     }
                                     encode(&mut req, &[b"EXEC"]);
                                 }

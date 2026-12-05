@@ -488,6 +488,17 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
                 R::Arr(None),
             ]))
         );
+        // Stage 11A: with several shards this one may span shards (a transaction with intents):
+        // each shard's part with more than one command is still one MULTI / EXEC group.
+        c.ok(&["multi"]);
+        c.ok(&["incr", "txa"]);
+        c.ok(&["incr", "txa"]);
+        c.ok(&["set", "txb", "1"]);
+        c.ok(&["set", "txc", "1"]);
+        assert_eq!(c.cmd(&["exec"]), {
+            let ok = R::Simple("OK".into());
+            R::Arr(Some(vec![R::Int(1), R::Int(2), ok.clone(), ok]))
+        });
     }
     let text = String::from_utf8_lossy(&dir.read_all()).into_owned();
     let cmds: Vec<&str> = text
@@ -495,6 +506,12 @@ fn transaction_is_logged_as_multi_exec_and_a_torn_one_is_dropped() {
         .filter(|l| !l.starts_with('*') && !l.starts_with('$') && !l.is_empty())
         .collect();
     let joined = cmds.join(" ");
+    let at = joined.find("incr txa incr txa").expect("transaction logged");
+    let before = joined[..at].trim_end();
+    assert!(
+        before.ends_with("MULTI") || before.ends_with("MULTI SELECT 2"),
+        "{joined}"
+    );
     if common::threads() == 1 {
         assert!(
             joined.contains("MULTI set t1 a SELECT 2 incr t2 EXEC set single 1 rpush l x RPOP l"),

@@ -179,8 +179,10 @@ every command runs on the one shard exactly as in stage 8. With N > 1:
   client state moved along (no channel when it is the connection's own thread). Replies keep their order: the
   connection awaits each command (or each pipeline group, below) before the next one.
 - **Split commands**: `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` with keys on several shards are split per
-  shard, sent in parallel and merged in argument order. `MSET` is not atomic across shards.
-- **Global barrier** (`Router::barrier` in `net/server.rs`): the connection's thread takes a process-wide async
+  shard, sent in parallel and merged in argument order. Since stage 11A they are atomic (see below).
+- **Global barrier** (`Router::barrier` in `net/server.rs`): since stage 11A only for `FLUSHDB`, `FLUSHALL`, `SAVE`, the
+  `BGSAVE` / `BGREWRITEAOF` cut and `EXEC` of a transaction queueing a server-wide command (it first takes a
+  global transaction, see stage 11A). The connection's thread takes a process-wide async
   lock (so only one barrier exists at a time and two never wait for each other), sends every other shard a
   "park" job and waits until all of them run it. A parked shard thread then only executes jobs sent on its
   private park channel (blocking its thread, so neither its connections' fast path nor its queue runs). The
@@ -191,26 +193,29 @@ every command runs on the one shard exactly as in stage 8. With N > 1:
   load per shard; there is no cross-file atomicity (a crash can keep one shard's part of a transaction and
   lose another's).
 - **Other multi-key commands across shards** (`RENAME`, `COPY` (also with `DB`), `SMOVE`, `LMOVE`, `RPOPLPUSH`,
-  `SINTERSTORE`, `ZUNIONSTORE`, `SUNION`, `MSETNX`, `LMPOP`, ...) run **atomically under the barrier**: the
-  keys are copied from their shards, the command runs on a scratch keyspace, and changed keys are written back
-  (logged as `DEL` + rewrite form). The price is a pause of every shard for the duration (tens of microseconds
-  plus one round trip per involved shard); a workload made of such commands does not scale with N.
+  `SINTERSTORE`, `ZUNIONSTORE`, `SUNION`, `MSETNX`, `LMPOP`, ...) run atomically: the keys are copied from their
+  shards, the command runs on a scratch keyspace, and changed keys are written back (logged as `DEL` + rewrite
+  form). Stage 9 did this under the barrier (a pause of every shard); since stage 11A it is a transaction with
+  intents on its keys only.
 - **`MULTI`/`EXEC`**: a transaction whose queued and watched keys all belong to one shard runs there as
-  before (no barrier). Otherwise (keys on several shards, or a queued server-wide command such as `DBSIZE`,
-  `FLUSHALL`, `KEYS`, `PUBLISH`, `INFO`, `SAVE`) `EXEC` takes the barrier, checks the watches, and routes each
+  before (no barrier). One that queues a server-wide command (`DBSIZE`, `FLUSHALL`, `KEYS`, `PUBLISH`, `INFO`,
+  `SAVE`, ...) runs under the barrier: `EXEC` takes the barrier, checks the watches, and routes each
   queued command as if sent alone (split, gathered, fanned out), so no other client sees it half done.
+  Since stage 11A one that only spans shards (no server-wide command) is a transaction with intents on its
+  keys instead (see below; stage 9 used the barrier for it too).
   `SUBSCRIBE` queued in a transaction subscribes on the connection's own thread, as outside one. Blocking
   commands in a transaction answer at once, as with one shard. `SAVE` inside such a transaction writes the
   file on the shard thread (it cannot leave the barrier section) and is a point-in-time image.
 - **`WATCH`** registers the client on the owner shard of each key (the existing per-key watcher lists and
   dirty flags of `Db`, which serve as key versions); a cross-shard `EXEC` checks those flags on every shard
-  under the barrier. `UNWATCH`, `DISCARD`, `RESET`, `EXEC` and a disconnect drop watches on every shard.
+  once its keys are locked (stage 11A; under the barrier in stage 9). `UNWATCH`, `DISCARD`, `RESET`, `EXEC` and a disconnect drop watches on every shard.
 - **Blocking commands whose keys span shards** (`BLPOP a b`, `BLMOVE src dst` to another shard, `BLMPOP`,
-  `BZPOP*`, `BZMPOP`): the command is first tried under the barrier. If it would block, the client is
+  `BZPOP*`, `BZMPOP`): the command is first tried as a transaction with intents on its keys (stage 9: under
+  the barrier). If it would block, the client is
   registered as a *remote waiter* on every shard owning a key it waits on, in the same per-key FIFO queues as
   local waiters. When such a key gets data the shard does not serve the remote waiter itself: it notifies the
   connection and keeps the key for it (the waiters behind it are not served meanwhile, so FIFO order holds
-  across shards). The connection retries the whole command under the barrier: if served, the result is
+  across shards). The connection retries the whole command as a transaction (under the barrier in stage 9): if served, the result is
   written back and the client leaves every queue (the key is then offered to the next waiter); if the data was
   taken by a non-blocking command in between, it keeps its place and waits again. Timeouts are handled by the
   connection. `INFO blocked_clients` counts such a client once.
@@ -262,3 +267,42 @@ every command runs on the one shard exactly as in stage 8. With N > 1:
   fsyncs); with several shards that happens on a blocking-pool thread.
 - **Big values**: the pre-write hook serializes a not-yet-saved value synchronously before the first write to it
   during a snapshot, so the first write to a huge collection pays for serializing it (see `BENCH.md`).
+
+## Stage 11A: atomic cross-shard operations
+
+A simplified version of Dragonfly's transactions (`crates/server/src/txn.rs`, `Router::tx_begin` in
+`net/server.rs`) replaces the global barrier for every operation on known keys:
+
+- **Transactions.** A cross-shard operation takes an id from a process-wide `AtomicU64` and is scheduled on
+  every shard involved: the shard puts it in a queue ordered by id and records a shared or exclusive *intent*
+  on each of its keys there (read-only commands take shared intents; locks are on key names, regardless of the
+  database). It becomes *active* on a shard as soon as no transaction with a smaller id holds a conflicting
+  intent there (the first in the queue always is; so is one whose keys are free). Once active on all its
+  shards the coordinator (the connection task) runs its hops; the last hop releases it, which activates the
+  ones waiting behind. Waits only go from larger to smaller ids, so there is no deadlock. A transaction that
+  reaches a shard where a conflicting *larger* id is already active is rejected there, cancelled everywhere
+  and rescheduled with a new id (in theory a transaction could be rejected repeatedly; nothing bounds it).
+- **Fast path.** A command on one shard runs at once (no id, no queue; one branch when the shard has no
+  transaction scheduled) unless one of its keys carries a conflicting intent; then it is scheduled as a
+  transaction of that shard and runs in its turn. The same holds for `EXEC` of a single-shard transaction
+  (its queued and watched keys), for commands of a pipeline group (the group stops there) and for blocked
+  clients woken by a write: a blocked command whose keys are locked is served when the transaction ends.
+- **Atomic now:** `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` across shards (one hop per shard that runs the
+  sub-command and releases; `MSET` checks memory once for all shards), `RENAME`, `COPY`, `SMOVE`, `LMOVE`,
+  `*STORE`, `MSETNX`, ... (copied, run, written back while the keys are locked), `MULTI`/`EXEC` over several
+  shards (intents on every queued key and on the watched keys; `WATCH` is checked once they are held; the
+  queued commands are routed one by one), and blocking commands over keys of several shards (tried, registered
+  and retried as transactions). Other shards keep serving every other key meanwhile.
+- **Global barrier**, kept for what needs the whole keyspace at one instant: `FLUSHDB`, `FLUSHALL`, `SAVE`
+  (now a point-in-time image across shards, serialized shard by shard while all are paused), the cut of
+  `BGSAVE` / `BGREWRITEAOF`, and `EXEC` of a transaction that queues a server-wide command. It first takes a
+  *global* transaction (conflicts with every key) on every shard, so no transaction is halfway through its hops
+  while the shards are parked. `KEYS`, `SCAN`, `DBSIZE`, `RANDOMKEY` and `INFO` still read each shard at its
+  own instant, without locks.
+- **AOF**: what a transaction's hops log on a shard is buffered apart (other commands of the shard may run
+  between its hops) and appended as one group when it is released there (`MULTI` ... `EXEC` if more than one
+  command). As before there is no atomicity across the per-shard files.
+- **Known gaps**: active expiry and eviction do not look at intents, so a key of a running transaction may
+  expire or be evicted between two of its hops (and that `DEL` is logged before the transaction's group).
+  Pipelines still group commands per shard without a transaction (see stage 9). `INFO` has
+  `tx_queue_lengths:` (transactions scheduled on each shard).
